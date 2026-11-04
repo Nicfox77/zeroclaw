@@ -25,6 +25,8 @@ use zeroclaw_kernel::session::{
 /// kernel-owned engine boundary; this is only a type alias.
 pub type SessionSource = dyn EngineSessionSource;
 mod seed;
+mod summary_cost;
+mod summary_deck;
 
 type SessionOwner = Arc<tokio::sync::Mutex<Option<Arc<SessionCoordinator>>>>;
 type SessionOwners = HashMap<(std::path::PathBuf, String), SessionOwner>;
@@ -229,7 +231,12 @@ impl NativeSessionHub {
                 "native owning agent differs"
             );
             return Ok(Arc::new(
-                EngineSession::with_actor(owner, stream, branch, subject, authority)
+                EngineSession::with_actor(owner, stream.clone(), branch, subject, authority)
+                    .with_summary_deck(Arc::new(summary_deck::Runtime {
+                        config: self.config.clone(),
+                        agent: alias,
+                        session: stream,
+                    }))
                     .with_source(Arc::new(self.clone())),
             ));
         }
@@ -237,6 +244,7 @@ impl NativeSessionHub {
         let initialize_session_id = session_id.clone();
         let creation_source = creation_source.to_owned();
         let initialize_stream = stream;
+        let deck_agent = alias.clone();
         let owner_principal_id = match &subject {
             EventActor::Principal { principal_id } => authority
                 .session_owner(&PrincipalId(principal_id.clone()))
@@ -303,7 +311,12 @@ impl NativeSessionHub {
             .await?;
         *session_owner = Some(Arc::clone(&owner));
         Ok(Arc::new(
-            EngineSession::with_actor(owner, stream, branch, subject, authority)
+            EngineSession::with_actor(owner, stream.clone(), branch, subject, authority)
+                .with_summary_deck(Arc::new(summary_deck::Runtime {
+                    config: self.config.clone(),
+                    agent: deck_agent,
+                    session: stream,
+                }))
                 .with_source(Arc::new(self.clone())),
         ))
     }
