@@ -6,6 +6,7 @@
 use zeroclaw_api::attribution::{ToolKind, ToolProvenance};
 use zeroclaw_api::tool_attribution;
 
+use crate::apply_patch::ApplyPatchTool;
 use crate::ask_user::AskUserTool;
 use crate::backup_tool::BackupTool;
 #[cfg(feature = "tools-external")]
@@ -95,6 +96,7 @@ use crate::web_fetch::WebFetchTool;
 #[cfg(feature = "tools-external")]
 use crate::web_search_tool::WebSearchTool;
 
+tool_attribution!(ApplyPatchTool, ToolKind::Plugin);
 tool_attribution!(AskUserTool, ToolKind::Wait);
 tool_attribution!(BackupTool, ToolKind::Plugin);
 #[cfg(feature = "tools-external")]

@@ -135,9 +135,10 @@ The following built-in capabilities are available when compiled and selected, wh
 | Tool | What it does |
 |---|---|
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
-| `file_read` | Read a file with line numbers; supports partial reads and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
+| `file_read` | Read a file with line numbers; supports partial reads, exact unprefixed UTF-8 output with `raw = true`, and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
 | `file_write` | Write a file (same path constraint) |
 | `file_edit` | Replace an exact string match in a file with new content |
+| `apply_patch` | Apply a validated multi-file add/update/delete patch using Codex patch syntax |
 | `glob_search` | List files matching a glob pattern within the workspace |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |

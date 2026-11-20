@@ -461,6 +461,11 @@ pub const BUILTIN_TOOLS: &[BuiltinToolSpec] = &[
         tier: ToolTier::Optional,
         compilation: BuiltinToolCompilation::Always,
     },
+    BuiltinToolSpec {
+        name: "apply_patch",
+        tier: ToolTier::Optional,
+        compilation: BuiltinToolCompilation::Always,
+    },
     // Browser.
     BuiltinToolSpec {
         name: "browser_open",

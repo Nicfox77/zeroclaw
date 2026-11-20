@@ -52,7 +52,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode."
+        "Read file contents with line numbers. Supports partial reading via offset and limit. Set raw=true to return exact UTF-8 file text without line-number prefixes or summaries, which is useful before an exact string edit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit and raw are ignored in that mode."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -75,6 +75,10 @@ impl Tool for FileReadTool {
                     "type": "string",
                     "enum": ["utf8", "base64"],
                     "description": "Output encoding (default: 'utf8'). Use 'base64' to read binary files as base64-encoded bytes."
+                },
+                "raw": {
+                    "type": "boolean",
+                    "description": "For UTF-8 reads, return exact file text without line-number prefixes or a line-count summary (default: false). offset/limit still select complete lines and preserve their original line endings."
                 }
             },
             "required": ["path"]
@@ -87,8 +91,9 @@ impl Tool for FileReadTool {
         // Text reads on an ephemeral runtime may return stale/empty data, so
         // they carry the loud warning instead
         let is_base64 = args.get("encoding").and_then(|v| v.as_str()) == Some("base64");
+        let is_raw_utf8 = !is_base64 && args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
         let mut result = self.read_path(args).await?;
-        if !self.persistent_writes && result.success && !is_base64 {
+        if !self.persistent_writes && result.success && !is_base64 && !is_raw_utf8 {
             result.output.map_text(with_ephemeral_workspace_warning);
         }
         Ok(result)
@@ -205,8 +210,15 @@ impl FileReadTool {
 
         match tokio::fs::read_to_string(&resolved_path).await {
             Ok(contents) => {
-                let lines: Vec<&str> = contents.lines().collect();
+                // Keep each line's original terminator. Numbered output strips
+                // it, while raw output can reproduce the exact selected text.
+                let lines: Vec<&str> = if contents.is_empty() {
+                    Vec::new()
+                } else {
+                    contents.split_inclusive('\n').collect()
+                };
                 let total = lines.len();
+                let raw = args.get("raw").and_then(|v| v.as_bool()).unwrap_or(false);
 
                 if total == 0 {
                     return Ok(ToolResult {
@@ -236,6 +248,13 @@ impl FileReadTool {
                 };
 
                 if start >= end {
+                    if raw {
+                        return Ok(ToolResult {
+                            success: true,
+                            output: ToolOutput::default(),
+                            error: None,
+                        });
+                    }
                     return Ok(ToolResult {
                         success: true,
                         output: format!("[No lines in range, file has {total} lines]").into(),
@@ -243,10 +262,22 @@ impl FileReadTool {
                     });
                 }
 
+                if raw {
+                    return Ok(ToolResult {
+                        success: true,
+                        output: ToolOutput::text(lines[start..end].concat()),
+                        error: None,
+                    });
+                }
+
                 let numbered: String = lines[start..end]
                     .iter()
                     .enumerate()
-                    .map(|(i, line)| format!("{}: {}", start + i + 1, line))
+                    .map(|(i, line)| {
+                        let line = line.strip_suffix('\n').unwrap_or(line);
+                        let line = line.strip_suffix('\r').unwrap_or(line);
+                        format!("{}: {}", start + i + 1, line)
+                    })
                     .collect::<Vec<_>>()
                     .join("\n");
 
@@ -433,6 +464,7 @@ mod tests {
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["offset"].is_object());
         assert!(schema["properties"]["limit"].is_object());
+        assert!(schema["properties"]["raw"].is_object());
         assert!(
             schema["required"]
                 .as_array()
@@ -463,6 +495,58 @@ mod tests {
         assert!(result.output.contains("1: hello world"));
         assert!(result.output.contains("[1 lines total]"));
         assert!(result.error.is_none());
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_read_raw_returns_exact_text_without_prefixes_or_summary() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_read_raw_exact");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let contents = "first line\nsecond line\nthird line\n";
+        tokio::fs::write(dir.join("test.txt"), contents)
+            .await
+            .unwrap();
+
+        let tool = test_tool(dir.clone());
+        let result = tool
+            .execute(json!({"path": "test.txt", "raw": true}))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(result.output.as_str(), contents);
+        assert!(!result.output.contains("[3 lines total]"));
+        assert!(!result.output.contains("1: first line"));
+
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+    }
+
+    #[tokio::test]
+    async fn file_read_raw_partial_preserves_selected_line_endings() {
+        let dir = std::env::temp_dir().join("zeroclaw_test_file_read_raw_partial");
+        let _ = tokio::fs::remove_dir_all(&dir).await;
+        tokio::fs::create_dir_all(&dir).await.unwrap();
+        let contents = "one\r\ntwo\r\nthree\r\n";
+        tokio::fs::write(dir.join("test.txt"), contents)
+            .await
+            .unwrap();
+
+        let tool = test_tool(dir.clone());
+        let result = tool
+            .execute(json!({
+                "path": "test.txt",
+                "raw": true,
+                "offset": 2,
+                "limit": 1
+            }))
+            .await
+            .unwrap();
+
+        assert!(result.success, "error: {:?}", result.error);
+        assert_eq!(result.output.as_str(), "two\r\n");
+        assert!(!result.output.contains("[Lines 2-2 of 3]"));
 
         let _ = tokio::fs::remove_dir_all(&dir).await;
     }
