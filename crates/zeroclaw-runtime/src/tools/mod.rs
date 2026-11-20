@@ -190,6 +190,7 @@ pub use sop_workshop::SopWorkshopTool;
 pub use spawn_subagent::SpawnSubagentTool;
 pub use todo_write::TodoWriteTool;
 pub use verifiable_intent::VerifiableIntentTool;
+pub use zeroclaw_tools::apply_patch::ApplyPatchTool;
 
 /// Re-entrant agent-spawning tools that must never be collapsed by the
 /// per-turn duplicate-call guard: launching several with the same prompt
@@ -2453,6 +2454,13 @@ fn all_tools_with_runtime_on_thread(
                 FileEditTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
+            security.clone(),
+        ))
+    );
+    register_tool!(
+        "apply_patch",
+        Arc::new(RateLimitedTool::new(
+            ApplyPatchTool::new_with_persistence(security.clone(), persistent_writes),
             security.clone(),
         ))
     );

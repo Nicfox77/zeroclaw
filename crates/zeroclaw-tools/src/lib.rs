@@ -9,6 +9,7 @@ pub mod microsoft365;
 pub mod util_helpers;
 
 pub mod a2a_client;
+pub mod apply_patch;
 pub mod ask_user;
 pub mod backup_tool;
 #[cfg(feature = "tools-external")]
