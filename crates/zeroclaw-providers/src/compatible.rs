@@ -18,6 +18,7 @@ use reqwest::{
     header::{HeaderMap, HeaderValue, USER_AGENT},
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use zeroclaw_api::media::{AttachmentKind, AttachmentReference};
 use zeroclaw_config::schema::{CacheTtl, ToolResultImagePolicy};
 
@@ -2510,6 +2511,151 @@ struct StreamChunkResponse {
     usage: Option<UsageInfo>,
 }
 
+#[derive(Debug, Default)]
+struct SseDiagnostics {
+    frames: u64,
+    choices: u64,
+    content_frames: u64,
+    non_empty_content_frames: u64,
+    content_chars: u64,
+    reasoning_frames: u64,
+    reasoning_chars: u64,
+    tool_call_frames: u64,
+    tool_argument_chars: u64,
+    token_id_count: u64,
+    token_ids_sample: Vec<String>,
+    unknown_top_level_fields: BTreeSet<String>,
+    unknown_delta_fields: BTreeSet<String>,
+    finish_reasons: BTreeSet<String>,
+}
+
+impl SseDiagnostics {
+    fn observe_frame(&mut self, value: &serde_json::Value) {
+        self.frames = self.frames.saturating_add(1);
+        if let Some(object) = value.as_object() {
+            for field in object.keys() {
+                if !matches!(
+                    field.as_str(),
+                    "id" | "object"
+                        | "created"
+                        | "model"
+                        | "choices"
+                        | "usage"
+                        | "system_fingerprint"
+                        | "service_tier"
+                        | "prompt_filter_results"
+                        | "provider"
+                        | "token_ids"
+                ) {
+                    self.unknown_top_level_fields.insert(field.clone());
+                }
+            }
+            self.observe_token_ids(object.get("token_ids"));
+        }
+        if let Some(choices) = value.get("choices").and_then(serde_json::Value::as_array) {
+            for choice in choices {
+                if let Some(object) = choice.as_object() {
+                    self.observe_token_ids(object.get("token_ids"));
+                    if let Some(delta) = object.get("delta").and_then(serde_json::Value::as_object)
+                    {
+                        self.observe_token_ids(delta.get("token_ids"));
+                    }
+                }
+            }
+        }
+    }
+
+    fn observe_token_ids(&mut self, value: Option<&serde_json::Value>) {
+        let Some(ids) = value.and_then(serde_json::Value::as_array) else {
+            return;
+        };
+        for id in ids {
+            let rendered = match id {
+                serde_json::Value::Number(number) => Some(number.to_string()),
+                serde_json::Value::String(text)
+                    if !text.is_empty()
+                        && text.chars().all(|character| character.is_ascii_digit()) =>
+                {
+                    Some(text.clone())
+                }
+                _ => None,
+            };
+            if let Some(rendered) = rendered {
+                self.token_id_count = self.token_id_count.saturating_add(1);
+                if self.token_ids_sample.len() < 8 {
+                    self.token_ids_sample.push(rendered);
+                }
+            }
+        }
+    }
+
+    fn observe_chunk(&mut self, chunk: &StreamChunkResponse) {
+        self.choices = self.choices.saturating_add(chunk.choices.len() as u64);
+        for choice in &chunk.choices {
+            if choice.delta.content.is_some() {
+                self.content_frames = self.content_frames.saturating_add(1);
+            }
+            if let Some(content) = extract_sse_text_delta(choice) {
+                self.non_empty_content_frames = self.non_empty_content_frames.saturating_add(1);
+                self.content_chars = self
+                    .content_chars
+                    .saturating_add(content.chars().count() as u64);
+            }
+            if let Some(reasoning) = extract_sse_reasoning_delta(choice) {
+                self.reasoning_frames = self.reasoning_frames.saturating_add(1);
+                self.reasoning_chars = self
+                    .reasoning_chars
+                    .saturating_add(reasoning.chars().count() as u64);
+            }
+            if let Some(tool_calls) = choice.delta.tool_calls.as_ref() {
+                self.tool_call_frames = self
+                    .tool_call_frames
+                    .saturating_add(u64::from(!tool_calls.is_empty()));
+                for tool_call in tool_calls {
+                    self.tool_argument_chars = self.tool_argument_chars.saturating_add(
+                        tool_call
+                            .function
+                            .as_ref()
+                            .and_then(|function| function.arguments.as_deref())
+                            .or(tool_call.arguments.as_deref())
+                            .map_or(0, |arguments| arguments.chars().count() as u64),
+                    );
+                }
+            }
+            for field in choice.delta.extensions.keys() {
+                if field != "token_ids" {
+                    self.unknown_delta_fields.insert(field.clone());
+                }
+            }
+            if let Some(reason) = &choice.finish_reason {
+                self.finish_reasons.insert(reason.clone());
+            }
+        }
+    }
+
+    fn to_metadata(&self) -> serde_json::Value {
+        serde_json::json!({
+            "kind": "sse_diagnostics",
+            "protocol": "chat_completions",
+            "frames": self.frames,
+            "choices": self.choices,
+            "content_frames": self.content_frames,
+            "non_empty_content_frames": self.non_empty_content_frames,
+            "content_chars": self.content_chars,
+            "reasoning_frames": self.reasoning_frames,
+            "reasoning_chars": self.reasoning_chars,
+            "tool_call_frames": self.tool_call_frames,
+            "tool_argument_chars": self.tool_argument_chars,
+            "token_ids_supplied": self.token_id_count > 0,
+            "token_id_count": self.token_id_count,
+            "token_ids_sample": self.token_ids_sample,
+            "unknown_top_level_fields": self.unknown_top_level_fields,
+            "unknown_delta_fields": self.unknown_delta_fields,
+            "finish_reasons": self.finish_reasons,
+        })
+    }
+}
+
 #[derive(Debug, Deserialize)]
 struct StreamChoice {
     #[serde(default)]
@@ -2652,6 +2798,13 @@ impl StreamToolCallAccumulator {
 }
 
 fn parse_sse_chunk(line: &str) -> StreamResult<Option<StreamChunkResponse>> {
+    parse_sse_chunk_with_diagnostics(line, None)
+}
+
+fn parse_sse_chunk_with_diagnostics(
+    line: &str,
+    mut diagnostics: Option<&mut SseDiagnostics>,
+) -> StreamResult<Option<StreamChunkResponse>> {
     let line = line.trim();
 
     if line.is_empty() || line.starts_with(':') {
@@ -2673,9 +2826,16 @@ fn parse_sse_chunk(line: &str) -> StreamResult<Option<StreamChunkResponse>> {
             crate::dispatch::ProviderProtocolFailure::new(value),
         )));
     }
-    serde_json::from_value(value)
+    if let Some(diagnostics) = diagnostics.as_deref_mut() {
+        diagnostics.observe_frame(&value);
+    }
+    let chunk = serde_json::from_value(value)
         .map(Some)
-        .map_err(StreamError::Json)
+        .map_err(StreamError::Json)?;
+    if let (Some(diagnostics), Some(chunk)) = (diagnostics, chunk.as_ref()) {
+        diagnostics.observe_chunk(chunk);
+    }
+    Ok(chunk)
 }
 
 /// Parse custom proxy tool events from SSE lines.
@@ -3104,6 +3264,7 @@ fn sse_bytes_to_events_for_contract(
         let mut saw_completion = false;
         let mut saw_done = false;
         let mut frame_open = false;
+        let mut diagnostics = SseDiagnostics::default();
 
         match response.error_for_status_ref() {
             Ok(_) => {}
@@ -3163,22 +3324,23 @@ fn sse_bytes_to_events_for_contract(
                             continue;
                         }
 
-                        let chunk = match parse_sse_chunk(&line) {
-                            Ok(Some(chunk)) => chunk,
-                            Ok(None) => {
-                                if line.trim().strip_prefix("data:").map(str::trim)
-                                    == Some("[DONE]")
-                                {
-                                    saw_completion = true;
-                                    saw_done = true;
+                        let chunk =
+                            match parse_sse_chunk_with_diagnostics(&line, Some(&mut diagnostics)) {
+                                Ok(Some(chunk)) => chunk,
+                                Ok(None) => {
+                                    if line.trim().strip_prefix("data:").map(str::trim)
+                                        == Some("[DONE]")
+                                    {
+                                        saw_completion = true;
+                                        saw_done = true;
+                                    }
+                                    continue;
                                 }
-                                continue;
-                            }
-                            Err(e) => {
-                                let _ = tx.send(Err(e)).await;
-                                return;
-                            }
-                        };
+                                Err(e) => {
+                                    let _ = tx.send(Err(e)).await;
+                                    return;
+                                }
+                            };
 
                         if let Some(model) = &chunk.model
                             && tx.send(Ok(StreamEvent::ProtocolMetadata(serde_json::json!({"kind":"served_attribution","protocol":"openai_chat","model":model})))).await.is_err()
@@ -3320,6 +3482,14 @@ fn sse_bytes_to_events_for_contract(
             }
         }
 
+        if diagnostics.frames > 0
+            && tx
+                .send(Ok(StreamEvent::ProtocolMetadata(diagnostics.to_metadata())))
+                .await
+                .is_err()
+        {
+            return;
+        }
         crate::stream_guard::finish_sse_stream(&tx, saw_completion, "[DONE] or finish_reason")
             .await;
     };
@@ -10170,6 +10340,78 @@ mod tests {
             matches!(events.last(), Some(Ok(StreamEvent::Final))),
             "got: {events:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn sse_diagnostics_are_structural_and_content_free() {
+        let events = collect_stream_events(
+            "data: {\"id\":\"chunk-1\",\"mystery_top\":\"SECRET_TOP\",\"token_ids\":[11,12],\"choices\":[{\"index\":0,\"delta\":{\"content\":\"SECRET CONTENT\",\"reasoning\":\"SECRET REASONING\",\"mystery_delta\":\"SECRET_DELTA\",\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"function\":{\"name\":\"do_it\",\"arguments\":\"SECRET_ARGS\"}}]},\"finish_reason\":\"tool_calls\"}]}\n\ndata: [DONE]\n\n",
+        )
+        .await;
+
+        let diagnostics = events
+            .iter()
+            .find_map(|event| match event {
+                Ok(StreamEvent::ProtocolMetadata(metadata))
+                    if metadata.get("kind").and_then(serde_json::Value::as_str)
+                        == Some("sse_diagnostics") =>
+                {
+                    Some(metadata)
+                }
+                _ => None,
+            })
+            .expect("stream emits structural diagnostics");
+
+        assert_eq!(diagnostics["frames"], 1);
+        assert_eq!(diagnostics["choices"], 1);
+        assert_eq!(diagnostics["content_frames"], 1);
+        assert_eq!(diagnostics["non_empty_content_frames"], 1);
+        assert_eq!(
+            diagnostics["content_chars"],
+            "SECRET CONTENT".chars().count()
+        );
+        assert_eq!(diagnostics["reasoning_frames"], 1);
+        assert_eq!(
+            diagnostics["reasoning_chars"],
+            "SECRET REASONING".chars().count()
+        );
+        assert_eq!(diagnostics["tool_call_frames"], 1);
+        assert_eq!(
+            diagnostics["tool_argument_chars"],
+            "SECRET_ARGS".chars().count()
+        );
+        assert_eq!(diagnostics["token_ids_supplied"], true);
+        assert_eq!(diagnostics["token_id_count"], 2);
+        assert_eq!(
+            diagnostics["token_ids_sample"],
+            serde_json::json!(["11", "12"])
+        );
+        assert_eq!(
+            diagnostics["unknown_top_level_fields"],
+            serde_json::json!(["mystery_top"])
+        );
+        assert_eq!(
+            diagnostics["unknown_delta_fields"],
+            serde_json::json!(["mystery_delta"])
+        );
+        assert_eq!(
+            diagnostics["finish_reasons"],
+            serde_json::json!(["tool_calls"])
+        );
+
+        let rendered = diagnostics.to_string();
+        for secret in [
+            "SECRET_TOP",
+            "SECRET CONTENT",
+            "SECRET REASONING",
+            "SECRET_DELTA",
+            "SECRET_ARGS",
+        ] {
+            assert!(
+                !rendered.contains(secret),
+                "diagnostics must not contain model text: {rendered}"
+            );
+        }
     }
 
     #[tokio::test]

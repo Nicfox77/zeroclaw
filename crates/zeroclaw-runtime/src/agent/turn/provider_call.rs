@@ -438,13 +438,23 @@ pub(crate) async fn call_provider(
                             {
                                 scope.record_stream_interruption_usage(usage);
                             }
-                            if stream_err
+                            let stream_was_semantic_empty = stream_err
                                 .downcast_ref::<StreamSemanticEmptyCompletion>()
-                                .is_some()
-                            {
+                                .is_some();
+                            let stream_sse_diagnostics = stream_err
+                                .downcast_ref::<StreamSemanticEmptyCompletion>()
+                                .and_then(|error| error.sse_diagnostics.as_ref());
+                            if stream_was_semantic_empty {
                                 scope.mark_stream_recovery_semantic_empty();
                             }
                             scope.record_stream_recovery_failure(&stream_err);
+                            let fallback_temperature = if stream_was_semantic_empty {
+                                zeroclaw_providers::reliable::semantic_empty_retry_temperature(
+                                    ctx.temperature,
+                                )
+                            } else {
+                                ctx.temperature
+                            };
                             let terminal_stream_error = stream_err
                                 .downcast_ref::<StreamProviderFailure>()
                                 .is_some_and(StreamProviderFailure::is_terminal);
@@ -458,6 +468,7 @@ pub(crate) async fn call_provider(
                                             "model": active_model,
                                             "iteration": iteration + 1,
                                             "error": scrub_credentials(&stream_err.to_string()),
+                                            "sse_diagnostics": stream_sse_diagnostics,
                                             "trace_id": ctx.turn_id,
                                         })),
                                     "llm_stream_terminal: provider stream error is terminal, not falling back to non-streaming chat"
@@ -521,7 +532,7 @@ pub(crate) async fn call_provider(
                                                     .chat_with_tool_round_policy(
                                                         request,
                                                         active_dispatch_model,
-                                                        ctx.temperature,
+                                                        fallback_temperature,
                                                         policy,
                                                     )
                                                     .await
@@ -1429,6 +1440,7 @@ mod streaming_fallback_tests {
     struct EmptyStreamThenTextProvider {
         stream_calls: Arc<AtomicUsize>,
         non_stream_calls: Arc<AtomicUsize>,
+        non_stream_temperatures: Arc<std::sync::Mutex<Vec<Option<f64>>>>,
         cancel_on_final: Option<tokio_util::sync::CancellationToken>,
         policies: Arc<std::sync::Mutex<Vec<ToolRoundPolicy>>>,
     }
@@ -1567,9 +1579,13 @@ mod streaming_fallback_tests {
             &self,
             _request: ChatRequest<'_>,
             _model: &str,
-            _temperature: Option<f64>,
+            temperature: Option<f64>,
         ) -> Result<ChatResponse> {
             self.non_stream_calls.fetch_add(1, Ordering::Relaxed);
+            self.non_stream_temperatures
+                .lock()
+                .unwrap()
+                .push(temperature);
             Ok(ChatResponse {
                 output_blocks: Vec::new(),
                 text: Some("fallback response".to_string()),
@@ -1918,11 +1934,13 @@ mod streaming_fallback_tests {
     async fn check_empty_stream_recovery(cancel_on_final: bool, policy: ToolRoundPolicy) {
         let stream_calls = Arc::new(AtomicUsize::new(0));
         let non_stream_calls = Arc::new(AtomicUsize::new(0));
+        let non_stream_temperatures = Arc::new(std::sync::Mutex::new(Vec::new()));
         let policies = Arc::new(std::sync::Mutex::new(Vec::new()));
         let token = tokio_util::sync::CancellationToken::new();
         let provider = EmptyStreamThenTextProvider {
             stream_calls: Arc::clone(&stream_calls),
             non_stream_calls: Arc::clone(&non_stream_calls),
+            non_stream_temperatures: Arc::clone(&non_stream_temperatures),
             cancel_on_final: cancel_on_final.then(|| token.clone()),
             policies: Arc::clone(&policies),
         };
@@ -1945,7 +1963,7 @@ mod streaming_fallback_tests {
             provider_name: "test-provider",
             model: "test-model",
             context_limits: zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(0),
-            temperature: Some(0.0),
+            temperature: Some(1.0),
             approval: None,
             channel_name: "test",
             channel_reply_target: None,
@@ -2031,6 +2049,11 @@ mod streaming_fallback_tests {
         let response = outcome.chat_result.expect("fallback response succeeds");
         assert_eq!(response.text.as_deref(), Some("fallback response"));
         assert_eq!(non_stream_calls.load(Ordering::Relaxed), 1);
+        assert_eq!(
+            *non_stream_temperatures.lock().unwrap(),
+            vec![Some(0.2)],
+            "semantic-empty recovery must lower the sampling temperature"
+        );
         assert_eq!(outcome.attempts.len(), 2);
         assert_eq!(outcome.attempts[1].provider_ref(), "primary");
         assert!(matches!(

@@ -181,6 +181,7 @@ impl std::error::Error for StreamPreExecutedToolsWithoutFinalResponse {}
 #[derive(Debug)]
 pub(crate) struct StreamSemanticEmptyCompletion {
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
+    pub(crate) sse_diagnostics: Option<serde_json::Value>,
 }
 
 impl std::fmt::Display for StreamSemanticEmptyCompletion {
@@ -608,7 +609,10 @@ mod tests {
     #[test]
     fn terminal_completion_diagnostics_are_stable_english() {
         let direct = zeroclaw_api::model_provider::SemanticEmptyTerminalCompletion;
-        let stream = StreamSemanticEmptyCompletion { usage: None };
+        let stream = StreamSemanticEmptyCompletion {
+            usage: None,
+            sse_diagnostics: None,
+        };
         let provider_tools = StreamPreExecutedToolsWithoutFinalResponse { usage: None };
 
         assert_eq!(

@@ -58,6 +58,7 @@ pub(crate) struct StreamedChatOutcome {
     pub(crate) suppressed_protocol: bool,
     pub(crate) usage: Option<zeroclaw_providers::traits::TokenUsage>,
     pub(crate) saw_pre_executed_tool_activity: bool,
+    pub(crate) sse_diagnostics: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Default)]
@@ -296,7 +297,14 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
             }
             // The bound provider capture persists protocol evidence; it is
             // neither visible content nor provider conversation context.
-            StreamEvent::ProtocolMetadata(_) | StreamEvent::ContentPosition(_) => {}
+            StreamEvent::ProtocolMetadata(metadata) => {
+                if metadata.get("kind").and_then(serde_json::Value::as_str)
+                    == Some("sse_diagnostics")
+                {
+                    outcome.sse_diagnostics = Some(metadata);
+                }
+            }
+            StreamEvent::ContentPosition(_) => {}
             StreamEvent::ToolCall(tool_call) => {
                 replay_blocking_activity = true;
                 outcome.tool_calls.push(tool_call);
@@ -499,6 +507,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
                 .with_attrs(::serde_json::json!({
                     "has_reasoning": !outcome.reasoning_content.trim().is_empty(),
                     "protocol_suppressed": outcome.suppressed_protocol,
+                    "sse_diagnostics": outcome.sse_diagnostics.as_ref(),
                 })),
             "model_provider stream completed without final text or tool calls"
         );
@@ -510,6 +519,7 @@ pub(crate) async fn consume_provider_streaming_response_with_policy(
         }
         return Err(StreamSemanticEmptyCompletion {
             usage: outcome.usage,
+            sse_diagnostics: outcome.sse_diagnostics,
         }
         .into());
     }
@@ -685,7 +695,14 @@ mod tests {
             _temperature: Option<f64>,
             _options: StreamOptions,
         ) -> BoxStream<'static, StreamResult<StreamEvent>> {
-            Box::pin(futures_util::stream::iter(vec![Ok(StreamEvent::Final)]))
+            Box::pin(futures_util::stream::iter(vec![
+                Ok(StreamEvent::ProtocolMetadata(serde_json::json!({
+                    "kind": "sse_diagnostics",
+                    "frames": 3,
+                    "finish_reasons": ["stop"],
+                }))),
+                Ok(StreamEvent::Final),
+            ]))
         }
     }
 
@@ -938,6 +955,15 @@ mod tests {
             err.to_string(),
             "provider stream completed without final text or tool calls"
         );
+        let semantic_empty = err
+            .downcast_ref::<StreamSemanticEmptyCompletion>()
+            .expect("semantic-empty cause remains typed");
+        let diagnostics = semantic_empty
+            .sse_diagnostics
+            .as_ref()
+            .expect("structural SSE diagnostics survive the error boundary");
+        assert_eq!(diagnostics["frames"], 3);
+        assert_eq!(diagnostics["finish_reasons"][0], "stop");
     }
 
     #[tokio::test]

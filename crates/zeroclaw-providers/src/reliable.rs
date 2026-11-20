@@ -25,6 +25,51 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use zeroclaw_api::turn_stop::{TurnStop, TurnStopCode, tag, turn_stop};
 
+/// Highest temperature used for the one semantic-empty recovery retry.
+pub const SEMANTIC_EMPTY_RETRY_MAX_TEMPERATURE: f64 = 0.2;
+
+/// A semantic-empty completion is separate from a transport retry. When the
+/// configured sampling temperature is higher than the conservative ceiling,
+/// the retry changes that input rather than resending a byte-identical
+/// request. An unset temperature also becomes [`SEMANTIC_EMPTY_RETRY_MAX_TEMPERATURE`].
+pub fn semantic_empty_retry_temperature(configured: Option<f64>) -> Option<f64> {
+    Some(
+        configured.map_or(SEMANTIC_EMPTY_RETRY_MAX_TEMPERATURE, |temperature| {
+            temperature.min(SEMANTIC_EMPTY_RETRY_MAX_TEMPERATURE)
+        }),
+    )
+}
+
+#[derive(Debug, Clone, Copy)]
+struct SemanticEmptyRetry {
+    temperature: Option<f64>,
+    used: bool,
+}
+
+impl SemanticEmptyRetry {
+    fn new(temperature: Option<f64>) -> Self {
+        Self {
+            temperature,
+            used: false,
+        }
+    }
+
+    /// Advance to the one changed-strategy attempt. A retry is refused when
+    /// the conservative temperature would not change the request at all.
+    fn advance(&mut self) -> bool {
+        if self.used {
+            return false;
+        }
+        self.used = true;
+        let next = semantic_empty_retry_temperature(self.temperature);
+        if next == self.temperature {
+            return false;
+        }
+        self.temperature = next;
+        true
+    }
+}
+
 /// Info about a model_provider fallback that occurred during a request.
 #[derive(Debug, Clone)]
 pub struct ProviderFallbackInfo {
@@ -2416,6 +2461,37 @@ impl ReliableModelProvider {
         *backoff_ms = (backoff_ms.saturating_mul(2)).min(10_000);
     }
 
+    async fn retry_after_semantic_empty(
+        &self,
+        retry: &mut SemanticEmptyRetry,
+        failures: &mut FailureEvents,
+        provider_name: &str,
+        model: &str,
+        attempt: u32,
+        backoff_ms: &mut u64,
+    ) -> bool {
+        let previous_temperature = retry.temperature;
+        if !retry.advance() {
+            return false;
+        }
+        ::zeroclaw_log::record!(
+            INFO,
+            ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Note)
+                .with_category(::zeroclaw_log::EventCategory::Provider)
+                .with_attrs(::serde_json::json!({
+                    "model_provider": provider_name,
+                    "model": model,
+                    "retry_reason": "semantic_empty",
+                    "temperature_before": previous_temperature,
+                    "temperature_after": retry.temperature,
+                })),
+            "ModelProvider semantic-empty retry changes sampling temperature"
+        );
+        self.backoff_after_empty_completion(failures, provider_name, model, attempt, backoff_ms)
+            .await;
+        true
+    }
+
     /// Record an invalid but HTTP-successful provider response. The retry
     /// loops use this as an ordinary failure so that exhaustion advances to
     /// fallback instead of returning a successful blank turn.
@@ -2564,6 +2640,7 @@ impl ModelProvider for ReliableModelProvider {
                 let mut backoff_ms = self.base_backoff_ms;
                 let mut last_error_detail: Option<String> = None;
                 let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
+                let mut semantic_empty_retry = SemanticEmptyRetry::new(temperature);
 
                 for attempt in 0..=self.max_retries {
                     commit_safeguard_fallback(None);
@@ -2574,22 +2651,25 @@ impl ModelProvider for ReliableModelProvider {
                             system_prompt,
                             message,
                             current_model,
-                            temperature,
+                            semantic_empty_retry.temperature,
                         ),
                     )
                     .await
                     {
                         Ok(resp) => {
                             if is_empty_text_completion(&resp) {
-                                if attempt < self.max_retries {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < self.max_retries
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -2654,15 +2734,18 @@ impl ModelProvider for ReliableModelProvider {
 
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
-                                if attempt < self.max_retries {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < self.max_retries
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -2865,6 +2948,7 @@ impl ModelProvider for ReliableModelProvider {
                 let mut backoff_ms = self.base_backoff_ms;
                 let mut last_error_detail: Option<String> = None;
                 let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
+                let mut semantic_empty_retry = SemanticEmptyRetry::new(temperature);
 
                 for attempt in 0..=self.max_retries {
                     commit_safeguard_fallback(None);
@@ -2874,22 +2958,25 @@ impl ModelProvider for ReliableModelProvider {
                         ProviderDispatch::from_ref(entry.provider()).chat_with_history(
                             &effective_messages,
                             current_model,
-                            temperature,
+                            semantic_empty_retry.temperature,
                         ),
                     )
                     .await
                     {
                         Ok(resp) => {
                             if is_empty_text_completion(&resp) {
-                                if attempt < self.max_retries {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < self.max_retries
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -2955,15 +3042,18 @@ impl ModelProvider for ReliableModelProvider {
 
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
-                                if attempt < self.max_retries {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < self.max_retries
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -3312,6 +3402,7 @@ impl ModelProvider for ReliableModelProvider {
                 let mut backoff_ms = self.base_backoff_ms;
                 let mut last_error_detail: Option<String> = None;
                 let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
+                let mut semantic_empty_retry = SemanticEmptyRetry::new(temperature);
 
                 for attempt in 0..=retry_limit {
                     commit_safeguard_fallback(None);
@@ -3322,7 +3413,7 @@ impl ModelProvider for ReliableModelProvider {
                             &effective_messages,
                             tools,
                             current_model,
-                            temperature,
+                            semantic_empty_retry.temperature,
                         ),
                     )
                     .await
@@ -3334,15 +3425,18 @@ impl ModelProvider for ReliableModelProvider {
                                 {
                                     accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
                                 }
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < retry_limit
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -3413,15 +3507,18 @@ impl ModelProvider for ReliableModelProvider {
 
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < retry_limit
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -3688,6 +3785,7 @@ impl ModelProvider for ReliableModelProvider {
                 let mut backoff_ms = self.base_backoff_ms;
                 let mut last_error_detail: Option<String> = None;
                 let mut last_diagnostic: Option<ProviderErrorDiagnostic> = None;
+                let mut semantic_empty_retry = SemanticEmptyRetry::new(temperature);
 
                 for attempt in 0..=retry_limit {
                     commit_safeguard_fallback(None);
@@ -3702,7 +3800,7 @@ impl ModelProvider for ReliableModelProvider {
                         ProviderDispatch::from_ref(entry.provider()).chat_with_tool_round_policy(
                             req,
                             current_model,
-                            temperature,
+                            semantic_empty_retry.temperature,
                             policy,
                         ),
                     )
@@ -3715,15 +3813,18 @@ impl ModelProvider for ReliableModelProvider {
                                 {
                                     accumulate_usage(&mut rejected_attempt_usage, Some(&usage));
                                 }
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < retry_limit
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -3794,15 +3895,18 @@ impl ModelProvider for ReliableModelProvider {
 
                             remember_refusal(&mut refusal_seen, &mut rejected_attempt_usage, &e);
                             if is_semantic_empty_completion_error(&e) {
-                                if attempt < retry_limit {
-                                    self.backoff_after_empty_completion(
-                                        &mut failures,
-                                        provider_name,
-                                        served_model,
-                                        attempt,
-                                        &mut backoff_ms,
-                                    )
-                                    .await;
+                                if attempt < retry_limit
+                                    && self
+                                        .retry_after_semantic_empty(
+                                            &mut semantic_empty_retry,
+                                            &mut failures,
+                                            provider_name,
+                                            served_model,
+                                            attempt,
+                                            &mut backoff_ms,
+                                        )
+                                        .await
+                                {
                                     continue;
                                 }
                                 self.record_empty_completion_failure(
@@ -4329,6 +4433,111 @@ mod tests {
     use futures_util::StreamExt;
     use std::sync::Arc;
     use zeroclaw_api::tool::ToolSpec;
+
+    #[test]
+    fn semantic_empty_retry_changes_temperature_at_most_once() {
+        let mut retry = SemanticEmptyRetry::new(Some(1.0));
+        assert!(retry.advance());
+        assert_eq!(retry.temperature, Some(0.2));
+        assert!(!retry.advance());
+        assert_eq!(retry.temperature, Some(0.2));
+
+        let mut unset = SemanticEmptyRetry::new(None);
+        assert!(unset.advance());
+        assert_eq!(unset.temperature, Some(0.2));
+
+        let mut already_conservative = SemanticEmptyRetry::new(Some(0.2));
+        assert!(!already_conservative.advance());
+        assert_eq!(already_conservative.temperature, Some(0.2));
+    }
+
+    struct TemperatureProbeProvider {
+        temperatures: Arc<Mutex<Vec<Option<f64>>>>,
+        calls: AtomicUsize,
+        recover_on_retry: bool,
+    }
+
+    #[async_trait]
+    impl ModelProvider for TemperatureProbeProvider {
+        async fn chat_with_system(
+            &self,
+            _system_prompt: Option<&str>,
+            _message: &str,
+            _model: &str,
+            temperature: Option<f64>,
+        ) -> anyhow::Result<String> {
+            self.temperatures.lock().unwrap().push(temperature);
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if self.recover_on_retry && self.calls.load(Ordering::SeqCst) > 1 {
+                Ok("recovered".into())
+            } else {
+                Ok(String::new())
+            }
+        }
+    }
+
+    impl ::zeroclaw_api::attribution::Attributable for TemperatureProbeProvider {
+        fn role(&self) -> ::zeroclaw_api::attribution::Role {
+            ::zeroclaw_api::attribution::Role::Provider(
+                ::zeroclaw_api::attribution::ProviderKind::Model(
+                    ::zeroclaw_api::attribution::ModelProviderKind::Custom,
+                ),
+            )
+        }
+
+        fn alias(&self) -> &str {
+            "TemperatureProbeProvider"
+        }
+    }
+
+    #[tokio::test]
+    async fn semantic_empty_retry_uses_lower_temperature_and_stops_after_changed_attempt() {
+        let temperatures = Arc::new(Mutex::new(Vec::new()));
+        let provider = ReliableModelProvider::new(
+            "temperature-probe",
+            vec![(
+                "primary".into(),
+                Box::new(TemperatureProbeProvider {
+                    temperatures: Arc::clone(&temperatures),
+                    calls: AtomicUsize::new(0),
+                    recover_on_retry: true,
+                }) as Box<dyn ModelProvider>,
+            )],
+            2,
+            1,
+        );
+
+        let response = provider
+            .chat_with_system(None, "prompt", "model", Some(1.0))
+            .await
+            .expect("changed-strategy retry recovers");
+        assert_eq!(response, "recovered");
+        assert_eq!(*temperatures.lock().unwrap(), vec![Some(1.0), Some(0.2)]);
+    }
+
+    #[tokio::test]
+    async fn semantic_empty_at_conservative_temperature_is_not_replayed_unchanged() {
+        let temperatures = Arc::new(Mutex::new(Vec::new()));
+        let provider = ReliableModelProvider::new(
+            "temperature-probe",
+            vec![(
+                "primary".into(),
+                Box::new(TemperatureProbeProvider {
+                    temperatures: Arc::clone(&temperatures),
+                    calls: AtomicUsize::new(0),
+                    recover_on_retry: false,
+                }) as Box<dyn ModelProvider>,
+            )],
+            2,
+            1,
+        );
+
+        provider
+            .chat_with_system(None, "prompt", "model", Some(0.2))
+            .await
+            .expect_err("unchanged semantic-empty retry must not be replayed");
+        assert_eq!(*temperatures.lock().unwrap(), vec![Some(0.2)]);
+    }
 
     struct PolicyProbeProvider {
         fail: bool,
