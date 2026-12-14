@@ -5401,6 +5401,75 @@ impl ModelProvider for OpenAiCompatibleModelProvider {
         .boxed()
     }
 
+    async fn prefill_prompt(
+        &self,
+        request: ProviderChatRequest<'_>,
+        model: &str,
+    ) -> anyhow::Result<()> {
+        if self.name != "llama.cpp" || request.messages.is_empty() {
+            return Ok(());
+        }
+        let url = reqwest::Url::parse(&self.chat_completions_url())?;
+        anyhow::ensure!(
+            matches!(url.scheme(), "http" | "https")
+                && matches!(url.host_str(), Some("127.0.0.1" | "[::1]"))
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none(),
+            "prefill_requires_loopback"
+        );
+        // Do not expand media markers or fetch any resources during maintenance.
+        if request.messages.iter().any(|m| {
+            !matches!(m.role.as_str(), "system" | "user" | "assistant")
+                || crate::multimodal::strip_media_markers(&m.content) != m.content
+        }) {
+            return Ok(());
+        }
+        let merge = self.effective_merge_system(model);
+        let (messages, merged) = Self::flatten_system_messages(request.messages, merge);
+        let tools = self.convert_tool_specs_for_model(request.tools, model);
+        let mut body = serde_json::to_value(self.build_streaming_native_tool_request(
+            model,
+            &messages,
+            tools,
+            None,
+            true,
+            merge,
+            merged,
+            request.thinking,
+        ))?;
+        // Some llama.cpp builds sample a token even for zero. Cap both
+        // sampling fields after applying profile extras and discard the reply.
+        body["n_predict"] = serde_json::json!(1);
+        body["max_tokens"] = serde_json::json!(1);
+        body["cache_prompt"] = serde_json::json!(true);
+        body["stream"] = serde_json::json!(false);
+        body["n"] = serde_json::json!(1);
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("stream_options");
+        }
+        let client = self
+            .add_tls_cert_to_builder(
+                Client::builder()
+                    .no_proxy()
+                    .redirect(reqwest::redirect::Policy::none())
+                    .timeout(std::time::Duration::from_secs(60)),
+            )
+            .build()?;
+        let mut send = client.post(url).json(&body);
+        for (name, value) in &self.extra_headers {
+            send = send.header(name, value);
+        }
+        let credential = self.resolve_credential().await?;
+        let response = self
+            .apply_auth_header(send, credential.as_deref())?
+            .send()
+            .await?;
+        anyhow::ensure!(response.status().is_success(), "prefill_failed");
+        Ok(())
+    }
+
     async fn warmup(&self) -> anyhow::Result<()> {
         // Probe the catalog without invoking inference. Unsupported endpoints are
         // still useful for connection warmup, so do not reject HTTP error statuses.
@@ -5691,6 +5760,33 @@ mod tests {
         let provider = make_model_provider("custom", &format!("http://{addr}"), Some("test-key"));
 
         (provider, captured, server)
+    }
+
+    #[tokio::test]
+    async fn continuous_prefill_is_local_and_bounded_and_preserves_whitespace() {
+        let (mut p, captured, server) = mock_non_streaming_response(serde_json::json!({})).await;
+        let rows = [
+            ChatMessage::user("example"),
+            ChatMessage::assistant("  result\n\n"),
+        ];
+        let request = || ProviderChatRequest {
+            messages: &rows,
+            tools: None,
+            thinking: None,
+        };
+        p.prefill_prompt(request(), "fixture").await.unwrap();
+        assert!(captured.lock().unwrap().is_empty());
+        p.name = "llama.cpp".into();
+        p.prefill_prompt(request(), "fixture").await.unwrap();
+        let remote = make_model_provider("llama.cpp", "https://example.invalid", None);
+        assert!(remote.prefill_prompt(request(), "fixture").await.is_err());
+        let calls = captured.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0]["cache_prompt"], true);
+        assert_eq!(calls[0]["n_predict"], 1);
+        assert_eq!(calls[0]["max_tokens"], 1);
+        assert_eq!(calls[0]["messages"][1]["content"], "  result\n\n");
+        server.abort();
     }
 
     fn make_cache_passthrough_model_provider(

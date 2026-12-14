@@ -211,6 +211,7 @@ trigger_ratio = 0.8
 emergency_ratio = 0.95
 nightly_full_compaction = false
 nightly_at = "03:00"
+warm_cache = false
 max_card_tokens = 1000
 timeout_secs = 60
 
@@ -299,6 +300,20 @@ An exchange larger than the entire recent allowance can be summarized from
 a labeled excerpt. On timeout, failure or oversized output, the cursor stays
 put for retry and the newest fitting exchanges remain available. Normal model
 capacity safeguards still apply to each request.
+
+### Optional local prompt prefill
+
+Set `warm_cache = true` for a local llama.cpp chat-completions server on
+`127.0.0.1` or `[::1]`. After a completed turn the background worker reads
+the new bounded projection, releases the history lock and requests a cached
+prefix with the original system messages and tool definitions. The server
+may sample one token. ZeroClaw discards the response and executes no tools.
+
+This is best effort. Changes to the system prompt, available tools or model
+can reduce reuse. Other providers, multiple fallback destinations and
+requests requiring media expansion are skipped. The extra inference can
+compete with the next message on a busy server. Leave it off to avoid this
+work. Measure cache hits on the server when tuning a local installation.
 
 ### Manual and nightly compaction
 

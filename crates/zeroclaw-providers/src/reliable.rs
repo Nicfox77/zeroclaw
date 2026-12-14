@@ -2528,6 +2528,16 @@ impl ModelProvider for ReliableModelProvider {
         })
     }
 
+    async fn prefill_prompt(&self, request: ChatRequest<'_>, model: &str) -> anyhow::Result<()> {
+        // Prefill may never fan out over fallback destinations.
+        if let [entry] = self.model_providers.as_slice()
+            && Self::provider_allowed_for_turn(entry)
+        {
+            entry.provider().prefill_prompt(request, model).await?;
+        }
+        Ok(())
+    }
+
     async fn warmup(&self) -> anyhow::Result<()> {
         for entry in &self.model_providers {
             let provider_name = entry.display_name.as_str();

@@ -370,10 +370,17 @@ pub(super) fn project_prior(messages: &mut Vec<ChatMessage>, prior: Option<&[Cha
 /// canonical transcript or losing tool-call IDs from a retained batch.
 #[derive(Clone, Debug)]
 pub struct Pressure {
+    prefix: Arc<std::sync::OnceLock<WarmPrefix>>,
     policy: ContinuousConfig,
     due: Arc<AtomicBool>,
     allowed: Arc<std::sync::OnceLock<Arc<std::collections::HashSet<String>>>>,
     rounds: Arc<Mutex<Vec<Round>>>,
+}
+#[derive(Debug)]
+struct WarmPrefix {
+    system: Vec<ChatMessage>,
+    tools: Option<Vec<zeroclaw_api::tool::ToolSpec>>,
+    model: String,
 }
 #[derive(Debug, Clone)]
 struct Round {
@@ -396,9 +403,29 @@ impl Pressure {
     pub(crate) fn new(policy: ContinuousConfig) -> Self {
         Self {
             policy,
+            prefix: Default::default(),
             due: Default::default(),
             allowed: Default::default(),
             rounds: Default::default(),
+        }
+    }
+
+    pub(crate) fn capture_prefix(
+        &self,
+        request: &[ChatMessage],
+        tools: Option<&[zeroclaw_api::tool::ToolSpec]>,
+        model: &str,
+    ) {
+        if self.policy.warm_cache {
+            self.prefix.get_or_init(|| WarmPrefix {
+                system: request
+                    .iter()
+                    .take_while(|m| m.role == "system")
+                    .cloned()
+                    .collect(),
+                tools: tools.map(<[_]>::to_vec),
+                model: model.to_owned(),
+            });
         }
     }
 
@@ -795,14 +822,38 @@ impl Turn {
             budget.trigger = 1;
         }
         Ok(zeroclaw_spawn::spawn!(async move {
-            let work = Self::compact(
-                archive,
-                &pressure.policy,
-                budget,
-                provider.as_ref(),
-                &model,
-                false,
-            );
+            let work = async {
+                let (archive, _) = Self::compact(
+                    archive,
+                    &pressure.policy,
+                    budget,
+                    provider.as_ref(),
+                    &model,
+                    false,
+                )
+                .await?;
+                if let Some(prefix) = pressure.prefix.get().filter(|p| p.model == model) {
+                    // Only the new bounded projection enters prefill. Release the
+                    // conversation lease before waiting for the local server.
+                    let prior =
+                        tokio::task::spawn_blocking(move || archive.project(&budget)).await??;
+                    let mut messages = prefix.system.clone();
+                    messages.extend(prior);
+                    let request = zeroclaw_api::model_provider::ChatRequest {
+                        messages: &messages,
+                        tools: prefix.tools.as_deref(),
+                        thinking: None,
+                    };
+                    if provider.prefill_prompt(request, &model).await.is_err() {
+                        zeroclaw_log::record!(
+                            WARN,
+                            zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                            "continuous_prefill_unavailable"
+                        );
+                    }
+                }
+                Ok::<(), anyhow::Error>(())
+            };
             if zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
                 pressure.allowed.get().cloned(),
                 work,

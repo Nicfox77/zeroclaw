@@ -2920,6 +2920,15 @@ async fn run_tool_call_loop_impl<'a>(
         } else {
             None
         };
+        if let Some(pressure) = &knobs.continuous
+            && !hook_structural_mutation
+        {
+            pressure.capture_prefix(
+                &provider_request_messages,
+                request_tools,
+                provider_dispatch_model,
+            );
+        }
         let llm_started_at = announce_llm_request(
             &ctx,
             &provider_request_messages,

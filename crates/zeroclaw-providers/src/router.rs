@@ -690,6 +690,14 @@ impl ModelProvider for RouterModelProvider {
             .unwrap_or(false)
     }
 
+    async fn prefill_prompt(&self, request: ChatRequest<'_>, model: &str) -> anyhow::Result<()> {
+        let (index, resolved) = self.resolve(model);
+        if let Some((_, provider)) = self.model_providers.get(index) {
+            provider.prefill_prompt(request, &resolved).await?;
+        }
+        Ok(())
+    }
+
     async fn warmup(&self) -> anyhow::Result<()> {
         for (name, model_provider) in &self.model_providers {
             ::zeroclaw_log::record!(

@@ -1111,6 +1111,12 @@ pub trait ModelProvider: Send + Sync + crate::attribution::Attributable {
         self.capabilities().vision
     }
 
+    /// Best-effort prompt prefill. Default off. This must never dispatch
+    /// tools, fall back to a remote provider or publish generated content.
+    async fn prefill_prompt(&self, _request: ChatRequest<'_>, _model: &str) -> anyhow::Result<()> {
+        Ok(())
+    }
+
     /// Warm up the HTTP connection pool.
     async fn warmup(&self) -> anyhow::Result<()> {
         Ok(())
@@ -1433,6 +1439,9 @@ impl<T: ModelProvider + ?Sized> ModelProvider for Arc<T> {
         self.as_ref().chat(request, model, temperature).await
     }
 
+    async fn prefill_prompt(&self, request: ChatRequest<'_>, model: &str) -> anyhow::Result<()> {
+        self.as_ref().prefill_prompt(request, model).await
+    }
     async fn warmup(&self) -> anyhow::Result<()> {
         self.as_ref().warmup().await
     }

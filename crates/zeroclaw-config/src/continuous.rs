@@ -29,6 +29,8 @@ pub struct ContinuousConfig {
     pub timeout_secs: u64,
     /// Allow the daemon to compact all remaining unsummarized exchanges once a day.
     pub nightly_full_compaction: bool,
+    /// Prefill the next conversation prefix on a loopback llama.cpp server.
+    pub warm_cache: bool,
     /// Daemon local time (24-hour HH:MM).
     pub nightly_at: String,
 }
@@ -46,6 +48,7 @@ impl Default for ContinuousConfig {
             max_card_tokens: 1000,
             timeout_secs: 60,
             nightly_full_compaction: false,
+            warm_cache: false,
             nightly_at: "03:00".into(),
         }
     }
