@@ -966,7 +966,7 @@ fn tools_to_openai_format(tools_registry: &[Box<dyn Tool>]) -> Vec<serde_json::V
         .collect()
 }
 
-fn autosave_memory_key(prefix: &str) -> String {
+pub(super) fn autosave_memory_key(prefix: &str) -> String {
     format!("{prefix}_{}", Uuid::new_v4())
 }
 
@@ -2244,6 +2244,18 @@ pub async fn run_with_capability_source(
                 )))
             }
         });
+        let linked = (origin == TurnOrigin::Interactive
+            && principal.is_none()
+            && internal_principal.is_none()
+            && !memory_free)
+            .then(|| super::continuous::Binding::terminal(&config, agent_alias))
+            .flatten();
+        let personal = linked.as_ref().map(|b| b.memory(&mem)).transpose()?;
+        let turn_mem = personal.as_ref().map_or(&mem, |r| &r.handle);
+        let memory_session_id = personal
+            .as_ref()
+            .map(|r| r.session.clone())
+            .or(memory_session_id);
 
         // ── Cost tracking context (scoped for CLI / cron / web agents) ──
         let cost_tracking_context =
@@ -2359,7 +2371,7 @@ pub async fn run_with_capability_source(
             if should_autosave_user_message(config.memory.auto_save, origin, &effective_msg) {
                 let user_key = autosave_memory_key("user_msg");
                 let store_start = std::time::Instant::now();
-                let store_result = mem
+                let store_result = turn_mem
                     .store(
                         &user_key,
                         &effective_msg,
@@ -2409,11 +2421,8 @@ pub async fn run_with_capability_source(
                 format!("{context}[{now}] {effective_msg}")
             };
 
-            let linked = (origin == TurnOrigin::Interactive)
-                .then(|| super::continuous::Binding::terminal(&config, agent_alias))
-                .flatten();
             let continuous = Box::pin(super::continuous::Turn::begin(
-                linked,
+                linked.clone(),
                 model_provider.clone(),
                 &model_name,
                 context_limits,
@@ -2481,7 +2490,7 @@ pub async fn run_with_capability_source(
                         runtime.shell_profile().as_ref(),
                     )?;
                 }
-                match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                match super::continuous::scope_memory(personal.clone(),zeroclaw_api::NATIVE_THINKING_OVERRIDE
                     .scope(
                         thinking_params.native_thinking,
                         TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
@@ -2545,7 +2554,7 @@ pub async fn run_with_capability_source(
                                 // source/transport/trust stay phase-1
                                 // placeholders until per-transport stamping.
                                 memory: Some(crate::agent::memory_inject::TurnMemory {
-                                    handle: mem.as_ref(),
+                                    handle: turn_mem.as_ref(),
                                     query: effective_msg.clone(),
                                     sessions: vec![memory_session_id.clone()],
                                     suppress: suppress_memory_inject,
@@ -2570,7 +2579,7 @@ pub async fn run_with_capability_source(
                                 )),
                             }),
                         ),
-                    )
+                    ))
                     .await
                 {
                     Ok(resp) => {
@@ -3017,7 +3026,7 @@ pub async fn run_with_capability_source(
                 if should_autosave_user_message(config.memory.auto_save, origin, &effective_input) {
                     let user_key = autosave_memory_key("user_msg");
                     let store_start = std::time::Instant::now();
-                    let store_result = mem
+                    let store_result = turn_mem
                         .store(
                             &user_key,
                             &effective_input,
@@ -3067,11 +3076,8 @@ pub async fn run_with_capability_source(
                     format!("{context}[{now}] {effective_input}")
                 };
 
-                let linked = (origin == TurnOrigin::Interactive)
-                    .then(|| super::continuous::Binding::terminal(&config, agent_alias))
-                    .flatten();
                 let continuous = Box::pin(super::continuous::Turn::begin(
-                    linked,
+                    linked.clone(),
                     model_provider.clone(),
                     &model_name,
                     context_limits,
@@ -3176,7 +3182,7 @@ pub async fn run_with_capability_source(
                             runtime.shell_profile().as_ref(),
                         )?;
                     }
-                    match zeroclaw_api::NATIVE_THINKING_OVERRIDE
+                    match super::continuous::scope_memory(personal.clone(),zeroclaw_api::NATIVE_THINKING_OVERRIDE
                         .scope(
                             thinking_params.native_thinking,
                             TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
@@ -3250,7 +3256,7 @@ pub async fn run_with_capability_source(
                                     // source/transport/trust stay phase-1
                                     // placeholders until per-transport stamping.
                                     memory: Some(crate::agent::memory_inject::TurnMemory {
-                                        handle: mem.as_ref(),
+                                        handle: turn_mem.as_ref(),
                                         query: effective_input.clone(),
                                         sessions: vec![memory_session_id.clone()],
                                         suppress: suppress_memory_inject,
@@ -3275,7 +3281,7 @@ pub async fn run_with_capability_source(
                                     )),
                                 }),
                             ),
-                        )
+                        ))
                         .await
                     {
                         Ok(resp) => break resp,

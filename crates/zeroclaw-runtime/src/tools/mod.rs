@@ -887,7 +887,7 @@ impl NativeMemoryBinding {
     fn begin_operation(&self) -> Arc<dyn Memory> {
         let mut started = self.operation_started.lock();
         *started = true;
-        Arc::clone(self.selected())
+        crate::agent::continuous::selected_memory(self.selected())
     }
 
     fn bind(
@@ -936,7 +936,7 @@ impl Memory for NativeMemoryBinding {
     }
 
     fn principal_scope(&self) -> Option<zeroclaw_api::memory_traits::PrincipalScope> {
-        self.selected().principal_scope()
+        crate::agent::continuous::selected_memory(self.selected()).principal_scope()
     }
 
     async fn store(

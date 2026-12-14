@@ -79,6 +79,27 @@ impl ContinuousConfig {
         Ok(())
     }
 
+    /// Every admitted connector uses the same existing principal. No channel
+    /// name, sender label, transient call ID or RPC session enters this key.
+    pub fn owner(&self, agent: &str) -> zeroclaw_api::memory_traits::PrincipalScope {
+        let id = if self.principal.is_empty() {
+            zeroclaw_api::principal::PrincipalId::SHARED_OPERATOR
+        } else {
+            &self.principal
+        };
+        zeroclaw_api::memory_traits::PrincipalScope::new(id).with_agent(Some(agent.to_owned()))
+    }
+
+    pub fn memory_session(&self, agent: &str) -> String {
+        use sha2::{Digest, Sha256};
+        let owner = self.owner(agent);
+        let mut digest = Sha256::new();
+        digest.update(agent.as_bytes());
+        digest.update([0]);
+        digest.update(owner.principal_id.as_bytes());
+        format!("continuous_{:x}", digest.finalize())
+    }
+
     pub fn owns(&self, principal: Option<&str>) -> bool {
         self.enabled && !self.principal.is_empty() && principal == Some(self.principal.as_str())
     }

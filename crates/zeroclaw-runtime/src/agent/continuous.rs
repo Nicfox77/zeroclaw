@@ -22,12 +22,73 @@ use zeroclaw_providers::multimodal::strip_media_markers;
 
 #[derive(Clone)]
 pub struct Binding {
+    alias: String,
     path: PathBuf,
     source: String,
     policy: ContinuousConfig,
 }
 
+use zeroclaw_api::memory_traits::Memory;
+
+#[derive(Clone)]
+pub struct MemoryRoute {
+    original: Arc<dyn Memory>,
+    pub handle: Arc<dyn Memory>,
+    pub session: String,
+}
+
+// Native tools are assembled before ingress is known. Only redirect tools
+// bound to this exact agent handle, for the lifetime of this turn.
+tokio::task_local! {static TURN_MEMORY: Option<MemoryRoute>;}
+pub async fn scope_memory<T>(
+    route: Option<MemoryRoute>,
+    future: impl std::future::Future<Output = T>,
+) -> T {
+    TURN_MEMORY.scope(route, future).await
+}
+pub(crate) fn is_selected(original: &Arc<dyn Memory>) -> bool {
+    !Arc::ptr_eq(original, &selected_memory(original))
+}
+pub(crate) fn selected_memory(original: &Arc<dyn Memory>) -> Arc<dyn Memory> {
+    TURN_MEMORY
+        .try_with(|route| {
+            route
+                .as_ref()
+                .filter(|r| Arc::ptr_eq(&r.original, original))
+                .map(|r| r.handle.clone())
+        })
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| original.clone())
+}
+
 impl Binding {
+    pub fn memory(&self, original: &Arc<dyn Memory>) -> Result<MemoryRoute> {
+        let scope = self.policy.owner(&self.alias);
+        if let Some(existing) = original.principal_scope() {
+            ensure!(
+                existing == scope,
+                "continuous owner does not match the agent memory scope"
+            );
+        }
+        let session = self.policy.memory_session(&self.alias);
+        use zeroclaw_api::attribution::{MemoryKind, Role};
+        let handle: Arc<dyn Memory> = if matches!(original.role(), Role::Memory(MemoryKind::None)) {
+            original.clone()
+        } else {
+            Arc::new(zeroclaw_memory::PrincipalPlaneMemory::for_conversation(
+                original.clone(),
+                scope,
+                session.clone(),
+            ))
+        };
+        Ok(MemoryRoute {
+            original: original.clone(),
+            handle,
+            session,
+        })
+    }
+
     fn new(
         config: &Config,
         alias: &str,
@@ -39,8 +100,9 @@ impl Binding {
         if !agent.enabled || !policy.enabled || !admit(policy) {
             return None;
         }
-        let key = format!("{:x}", Sha256::digest(alias.as_bytes()));
+        let key = policy.memory_session(alias);
         Some(Self {
+            alias: alias.into(),
             path: config.data_dir.join("continuous").join(key),
             source,
             policy: policy.clone(),
@@ -528,6 +590,7 @@ impl Turn {
             path,
             policy,
             source,
+            ..
         }) = binding
         else {
             return Ok(None);
@@ -884,6 +947,63 @@ mod tests {
         .unwrap()
         .unwrap()
     }
+    #[tokio::test]
+    async fn continuous_memory_follows_direct_voice_and_restores_the_original_handle() {
+        use zeroclaw_api::memory_traits::{MemoryCategory, PrincipalScope};
+        let dir = tempfile::tempdir().unwrap();
+        let c = config(dir.path());
+        let original: Arc<dyn Memory> =
+            Arc::new(zeroclaw_memory::SqliteMemory::new("test", dir.path()).unwrap());
+        let terminal = Binding::terminal(&c, "fixture")
+            .unwrap()
+            .memory(&original)
+            .unwrap();
+        let msg = ChannelMessage {
+            channel: "simplex".into(),
+            channel_alias: Some("phone".into()),
+            platform_sender_id: Some("17".into()),
+            reply_target: "17".into(),
+            voice_origin: true,
+            ..Default::default()
+        };
+        let phone = Binding::channel(&c, "fixture", &msg, false)
+            .unwrap()
+            .memory(&original)
+            .unwrap();
+        assert_eq!(terminal.session, phone.session);
+        let other: Arc<dyn Memory> = Arc::new(zeroclaw_memory::PrincipalPlaneMemory::new(
+            original.clone(),
+            PrincipalScope::new("user:other"),
+        ));
+        assert!(
+            Binding::terminal(&c, "fixture")
+                .unwrap()
+                .memory(&other)
+                .is_err()
+        );
+        scope_memory(Some(terminal), async {
+            assert!(Arc::ptr_eq(&other, &selected_memory(&other)));
+            selected_memory(&original)
+                .store(
+                    "code",
+                    "cinnabar",
+                    MemoryCategory::Conversation,
+                    Some("cli"),
+                )
+                .await
+                .unwrap();
+        })
+        .await;
+        assert!(Arc::ptr_eq(&original, &selected_memory(&original)));
+        assert!(original.get("code").await.unwrap().is_none());
+        let hits = phone
+            .handle
+            .recall("cinnabar", 5, Some("phone"), None, None)
+            .await
+            .unwrap();
+        assert_eq!(hits[0].session_id.as_deref(), Some(phone.session.as_str()));
+    }
+
     #[tokio::test]
     async fn continuous_terminal_chat_and_direct_voice_use_one_archive() {
         let dir = tempfile::tempdir().unwrap();

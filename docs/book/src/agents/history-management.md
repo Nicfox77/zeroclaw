@@ -237,11 +237,26 @@ feature restores separate context on the next configuration load.
 ### How the rolling deck works
 
 ZeroClaw keeps completed user questions and final replies in SQLite under
-`continuous/<agent hash>/conversation.db` in the data directory. The archive
+`continuous/<conversation key>/conversation.db` in the data directory. The archive
 starts with the first linked exchange. It does not import earlier sessions.
 Media markers become placeholders. System prompts, tool traces and injected
-long-term memories are excluded. The configured memory backend can still
-retrieve relevant facts independently of the deck.
+long-term memories are excluded. The configured backend retrieves facts
+independently of the deck.
+
+Linked turns use one memory owner and one stable session key for automatic
+saves, recall and native memory tools. The owner is the configured principal
+or the local operator when omitted. Transport IDs still route replies.
+Changing the owner starts a separate archive and memory scope. Restart the
+daemon after editing these settings. Existing channel memories stay in place
+and are never imported automatically.
+
+SQLite uses private rows. Lucid keeps owner data on its local SQLite mirror
+because the remote daemon cannot isolate owners. Markdown stores private
+files under `continuous-memory/<conversation key>` in the data directory.
+PostgreSQL and Qdrant use an isolated agent partition without sibling grants.
+Disabling memory leaves history and compaction available. Backend retention
+settings still apply. Linked turns skip the channel's shared consolidation
+worker to keep private messages out of the workspace.
 
 The history allowance is capped at half of the selected route's context
 budget, leaving room for the current question, system text, tools and output.
@@ -295,5 +310,5 @@ Treat the archive and backups as sensitive. It stores plaintext and grows
 with usage. Clearing a channel or deleting an RPC session leaves this
 separate archive intact. To start over, stop all writers, move the agent's
 archive directory including SQLite sidecar files to protected storage and
-restart. The directory name is the lowercase SHA-256 hex digest of the agent
-alias. Changing long-term memory backends leaves the archive in place.
+restart. The directory name uses `continuous_` and the SHA-256 digest of the
+agent alias, a zero byte and the owner ID. Changing long-term memory backends leaves the archive in place.

@@ -2049,10 +2049,14 @@ impl Agent {
         // ingress origin (agent::memory_inject).
         if self.auto_save {
             let store_start = std::time::Instant::now();
-            let store_result = self
-                .memory
+            let key = if super::continuous::is_selected(&self.memory) {
+                super::loop_::autosave_memory_key("user_msg")
+            } else {
+                "user_msg".into()
+            };
+            let store_result = super::continuous::selected_memory(&self.memory)
                 .store(
-                    "user_msg",
+                    &key,
                     user_message,
                     MemoryCategory::Conversation,
                     self.memory_session_id.as_deref(),
@@ -2394,10 +2398,14 @@ impl Agent {
                 // but route through the round's messages instead of self.history/new_msgs.
                 if self.auto_save {
                     let store_start = std::time::Instant::now();
-                    let store_result = self
-                        .memory
+                    let key = if super::continuous::is_selected(&self.memory) {
+                        super::loop_::autosave_memory_key("user_msg")
+                    } else {
+                        "user_msg".into()
+                    };
+                    let store_result = super::continuous::selected_memory(&self.memory)
                         .store(
-                            "user_msg",
+                            &key,
                             input.text(),
                             MemoryCategory::Conversation,
                             self.memory_session_id.as_deref(),
@@ -5132,6 +5140,15 @@ impl Agent {
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
         let mut steering = CloseSteeringOnExit(steering_rx);
+        let personal = binding
+            .as_ref()
+            .map(|b| b.memory(&self.memory))
+            .transpose()
+            .map_err(|error| StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            })?;
         // Resolving context limits can consult the provider before turn routing.
         let continuous = if binding.is_some() {
             Box::pin(super::continuous::Turn::begin(
@@ -5149,8 +5166,9 @@ impl Agent {
         } else {
             None
         };
-        let result = self
-            .turn_streamed_with_steering_body(
+        let result = super::continuous::scope_memory(
+            personal,
+            self.turn_streamed_with_steering_body(
                 continuous
                     .as_ref()
                     .map(|t| (t.prior.as_slice(), t.pressure.clone())),
@@ -5158,8 +5176,9 @@ impl Agent {
                 event_tx,
                 cancel_token,
                 steering.0.as_deref_mut(),
-            )
-            .await;
+            ),
+        )
+        .await;
         if let (Some(turn), Ok(success)) = (continuous, &result)
             && turn.finish(user_message, &success.response).await.is_err()
         {
@@ -5183,6 +5202,7 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let turn_memory = super::continuous::selected_memory(&self.memory);
         let shared_history = continuous.as_ref().map(|(history, _)| *history);
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
@@ -5594,7 +5614,7 @@ impl Agent {
                             // Direct embedded Agent::turn call; source/transport/
                             // trust stay placeholders, not yet stamped at the edge.
                             memory: Some(crate::agent::memory_inject::TurnMemory {
-                                handle: self.memory.as_ref(),
+                                handle: turn_memory.as_ref(),
                                 query: user_message.to_string(),
                                 sessions: vec![self.memory_session_id.clone()],
                                 suppress: false,

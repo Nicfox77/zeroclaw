@@ -9892,6 +9892,25 @@ async fn process_channel_message_body(
         }
     };
     let history_user_content = msg.content.clone();
+    let direct_message = target_channel
+        .as_ref()
+        .map(|c| c.is_direct_message(&msg))
+        .unwrap_or(false);
+    let binding = zeroclaw_runtime::agent::continuous::Binding::channel(
+        &ctx.live_config.read(),
+        &ctx.agent_alias,
+        &msg,
+        direct_message,
+    );
+    let Ok(personal) = binding.as_ref().map(|b| b.memory(&ctx.memory)).transpose() else {
+        zeroclaw_log::record!(
+            WARN,
+            zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+            "continuous_memory_owner_mismatch"
+        );
+        return;
+    };
+    let turn_mem = personal.as_ref().map_or(&ctx.memory, |r| &r.handle);
     // Autosave must not persist heavy/private inline `data:` image bytes into
     // durable memory. Strip them here (path/markers are preserved) before the
     // store; the channel-history cache still keeps the re-loadable markers via
@@ -9902,8 +9921,7 @@ async fn process_channel_message_body(
         && !zeroclaw_memory::should_skip_autosave_content(&autosave_content)
     {
         let autosave_key = runtime_conversation_memory_key(ctx.as_ref(), &msg);
-        let _ = ctx
-            .memory
+        let _ = turn_mem
             .store(
                 &autosave_key,
                 &autosave_content,
@@ -9987,16 +10005,6 @@ async fn process_channel_message_body(
     // within the context budget
     collapse_inline_image_payloads(&mut prior_turns);
 
-    let direct_message = target_channel
-        .as_ref()
-        .map(|c| c.is_direct_message(&msg))
-        .unwrap_or(false);
-    let binding = zeroclaw_runtime::agent::continuous::Binding::channel(
-        &ctx.live_config.read(),
-        &ctx.agent_alias,
-        &msg,
-        direct_message,
-    );
     let continuous = match Box::pin(zeroclaw_runtime::agent::continuous::Turn::begin(
         binding,
         active_model_provider.clone(),
@@ -10026,6 +10034,9 @@ async fn process_channel_message_body(
         .collect();
     if is_group_chat {
         memory_sessions.push(Some(history_key.clone()));
+    }
+    if let Some(route) = &personal {
+        memory_sessions = vec![Some(route.session.clone())];
     }
 
     let per_turn_excluded_tools: &[String] =
@@ -10816,7 +10827,7 @@ async fn process_channel_message_body(
                 new_messages_out: None,
                 image_cache: None,
                 memory: Some(zeroclaw_runtime::agent::memory_inject::TurnMemory {
-                    handle: ctx.memory.as_ref(),
+                    handle: turn_mem.as_ref(),
                     query: msg.content.clone(),
                     sessions: memory_sessions.clone(),
                     suppress: false,
@@ -10865,6 +10876,8 @@ async fn process_channel_message_body(
             let tool_loop = zeroclaw_runtime::agent::loop_::TOOL_LOOP_COST_TRACKING_CONTEXT
                 .scope(cost_tracking_context.clone(), tool_loop);
             let tool_loop = scope_session_key(Some(history_key.clone()), tool_loop);
+            let tool_loop =
+                zeroclaw_runtime::agent::continuous::scope_memory(personal.clone(), tool_loop);
             let tool_loop = zeroclaw_api::TOOL_LOOP_ACTIVE_CONVERSATION.scope(
                 Some(zeroclaw_api::conversation_binding::ActiveConversation {
                     surface: zeroclaw_api::conversation_binding::ConversationSurface::Channel,
@@ -11376,7 +11389,10 @@ async fn process_channel_message_body(
             // agent's resolved temperature through unchanged — `None`
             // means the provider sends no `temperature` field (necessary
             // for models that reject it, e.g. claude-opus-4-7).
-            if ctx.auto_save_memory && msg.content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS {
+            if personal.is_none()
+                && ctx.auto_save_memory
+                && msg.content.chars().count() >= AUTOSAVE_MIN_MESSAGE_CHARS
+            {
                 let memory_strategy = Arc::clone(&ctx.memory_strategy);
                 let model_provider = Arc::clone(&ctx.model_provider);
                 let model = ctx.model.to_string();

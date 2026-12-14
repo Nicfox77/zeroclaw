@@ -27,6 +27,7 @@ pub struct PrincipalPlaneMemory {
     inner: Arc<dyn Memory>,
     scope: PrincipalScope,
     name: String,
+    session: Option<String>,
 }
 
 impl Attributable for PrincipalPlaneMemory {
@@ -45,7 +46,25 @@ impl PrincipalPlaneMemory {
     #[must_use]
     pub fn new(inner: Arc<dyn Memory>, scope: PrincipalScope) -> Self {
         let name = format!("principal:{}", inner.name());
-        Self { inner, scope, name }
+        Self {
+            inner,
+            scope,
+            name,
+            session: None,
+        }
+    }
+
+    /// Pin even tool calls without a session to the linked conversation.
+    #[must_use]
+    pub fn for_conversation(
+        inner: Arc<dyn Memory>,
+        scope: PrincipalScope,
+        session: String,
+    ) -> Self {
+        Self {
+            session: Some(session),
+            ..Self::new(inner, scope)
+        }
     }
 
     /// The scope every routed operation carries.
@@ -86,7 +105,13 @@ impl Memory for PrincipalPlaneMemory {
         session_id: Option<&str>,
     ) -> anyhow::Result<()> {
         self.inner
-            .store_for_principal(&self.scope, key, content, category, session_id)
+            .store_for_principal(
+                &self.scope,
+                key,
+                content,
+                category,
+                self.session.as_deref().or(session_id),
+            )
             .await
     }
 
@@ -99,7 +124,14 @@ impl Memory for PrincipalPlaneMemory {
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         self.inner
-            .recall_for_principal(&self.scope, query, limit, session_id, since, until)
+            .recall_for_principal(
+                &self.scope,
+                query,
+                limit,
+                self.session.as_deref().or(session_id),
+                since,
+                until,
+            )
             .await
     }
 
@@ -113,7 +145,11 @@ impl Memory for PrincipalPlaneMemory {
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
         self.inner
-            .list_for_principal(&self.scope, category, session_id)
+            .list_for_principal(
+                &self.scope,
+                category,
+                self.session.as_deref().or(session_id),
+            )
             .await
     }
 
@@ -154,7 +190,13 @@ impl Memory for PrincipalPlaneMemory {
             scope = scope.with_namespace(Some(namespace.to_string()));
         }
         self.inner
-            .store_for_principal(&scope, key, content, category, session_id)
+            .store_for_principal(
+                &scope,
+                key,
+                content,
+                category,
+                self.session.as_deref().or(session_id),
+            )
             .await
     }
 
@@ -174,7 +216,14 @@ impl Memory for PrincipalPlaneMemory {
             let scope = self.scoped_to_agent(Some(agent));
             results.extend(
                 self.inner
-                    .recall_for_principal(&scope, query, limit, session_id, since, until)
+                    .recall_for_principal(
+                        &scope,
+                        query,
+                        limit,
+                        self.session.as_deref().or(session_id),
+                        since,
+                        until,
+                    )
                     .await?,
             );
         }
@@ -196,7 +245,14 @@ impl Memory for PrincipalPlaneMemory {
             .clone()
             .with_namespace(Some(namespace.to_string()));
         self.inner
-            .recall_for_principal(&scope, query, limit, session_id, since, until)
+            .recall_for_principal(
+                &scope,
+                query,
+                limit,
+                self.session.as_deref().or(session_id),
+                since,
+                until,
+            )
             .await
     }
 

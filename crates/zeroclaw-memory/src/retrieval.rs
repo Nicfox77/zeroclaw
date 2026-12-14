@@ -99,6 +99,9 @@ impl Default for RetrievalConfig {
 
 /// Optional-cache decorator wrapping a `Memory` backend.
 pub struct RetrievalPipeline {
+    /// Backends without native principal predicates get an isolated store
+    /// for the configured owner. Other principals never use this store.
+    personal: Option<(PrincipalScope, Arc<dyn Memory>)>,
     memory: Arc<dyn Memory>,
     config: RetrievalConfig,
     hot_cache: Mutex<HashMap<RetrievalCacheKey, CachedResult>>,
@@ -120,8 +123,24 @@ impl ::zeroclaw_api::attribution::Attributable for RetrievalPipeline {
 }
 
 impl RetrievalPipeline {
+    pub(crate) fn with_personal(
+        mut self,
+        personal: Option<(PrincipalScope, Arc<dyn Memory>)>,
+    ) -> Self {
+        self.personal = personal;
+        self
+    }
+
+    fn personal(&self, scope: &PrincipalScope) -> Option<&dyn Memory> {
+        self.personal
+            .as_ref()
+            .filter(|(owner, _)| owner == scope)
+            .map(|(_, memory)| memory.as_ref())
+    }
+
     pub fn new(memory: Arc<dyn Memory>, config: RetrievalConfig) -> Self {
         Self {
+            personal: None,
             memory,
             config,
             hot_cache: Mutex::new(HashMap::new()),
@@ -319,6 +338,9 @@ impl Memory for RetrievalPipeline {
         category: MemoryCategory,
         session_id: Option<&str>,
     ) -> anyhow::Result<()> {
+        if let Some(private) = self.personal(scope) {
+            return private.store(key, content, category, session_id).await;
+        }
         let result = self
             .memory
             .store_for_principal(scope, key, content, category, session_id)
@@ -336,6 +358,9 @@ impl Memory for RetrievalPipeline {
         since: Option<&str>,
         until: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        if let Some(private) = self.personal(scope) {
+            return private.recall(query, limit, session_id, since, until).await;
+        }
         self.memory
             .recall_for_principal(scope, query, limit, session_id, since, until)
             .await
@@ -347,6 +372,9 @@ impl Memory for RetrievalPipeline {
         category: Option<&MemoryCategory>,
         session_id: Option<&str>,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        if let Some(private) = self.personal(scope) {
+            return private.list(category, session_id).await;
+        }
         self.memory
             .list_for_principal(scope, category, session_id)
             .await
@@ -357,6 +385,9 @@ impl Memory for RetrievalPipeline {
         scope: &PrincipalScope,
         key: &str,
     ) -> anyhow::Result<Option<MemoryEntry>> {
+        if let Some(private) = self.personal(scope) {
+            return private.get(key).await;
+        }
         self.memory.get_for_principal(scope, key).await
     }
 
@@ -365,6 +396,9 @@ impl Memory for RetrievalPipeline {
         scope: &PrincipalScope,
         key: &str,
     ) -> anyhow::Result<bool> {
+        if let Some(private) = self.personal(scope) {
+            return private.forget(key).await;
+        }
         let result = self.memory.forget_for_principal(scope, key).await;
         if !matches!(&result, Ok(false)) {
             self.invalidate_cache();
@@ -373,6 +407,9 @@ impl Memory for RetrievalPipeline {
     }
 
     async fn count_for_principal(&self, scope: &PrincipalScope) -> anyhow::Result<usize> {
+        if let Some(private) = self.personal(scope) {
+            return private.count().await;
+        }
         self.memory.count_for_principal(scope).await
     }
 
@@ -381,6 +418,9 @@ impl Memory for RetrievalPipeline {
         scope: &PrincipalScope,
         filter: &ExportFilter,
     ) -> anyhow::Result<Vec<MemoryEntry>> {
+        if let Some(private) = self.personal(scope) {
+            return private.export(filter).await;
+        }
         self.memory.export_for_principal(scope, filter).await
     }
 

@@ -982,15 +982,22 @@ pub fn create_memory_for_migration(config: &Config) -> anyhow::Result<Box<dyn Me
 /// activating the decorator does not change default per-agent recall. The
 /// reserved `"fts"` / `"vector"` names and `fts_early_return_score` are inert
 /// until `Memory` exposes distinct FTS and vector operations.
-fn wrap_in_retrieval_pipeline(memory: Arc<dyn Memory>, config: &MemoryConfig) -> Arc<dyn Memory> {
+fn wrap_personal_pipeline(
+    memory: Arc<dyn Memory>,
+    config: &MemoryConfig,
+    personal: Option<(zeroclaw_api::memory_traits::PrincipalScope, Arc<dyn Memory>)>,
+) -> Arc<dyn Memory> {
     let cache_enabled = config.retrieval_stages.iter().any(|stage| stage == "cache");
-    Arc::new(retrieval::RetrievalPipeline::new(
-        memory,
-        RetrievalConfig {
-            cache_enabled,
-            ..RetrievalConfig::default()
-        },
-    ))
+    Arc::new(
+        retrieval::RetrievalPipeline::new(
+            memory,
+            RetrievalConfig {
+                cache_enabled,
+                ..RetrievalConfig::default()
+            },
+        )
+        .with_personal(personal),
+    )
 }
 
 /// Local Markdown and disabled agents bypass the install-wide backend.
@@ -1154,7 +1161,25 @@ pub async fn create_memory_for_agent(
             &config.data_dir,
             config.memory.audit_enabled,
         )?);
-        return Ok(wrap_in_retrieval_pipeline(audited, &config.memory));
+        let personal = if agent_cfg.continuous.enabled {
+            // Markdown ignores session filters. Keep the owner's files out
+            // of the ordinary workspace, including peer-readable files.
+            let key = agent_cfg.continuous.memory_session(agent_alias);
+            let path = config.data_dir.join("continuous-memory").join(key);
+            let store = ScannedMemory::new(
+                MarkdownMemory::new("markdown", &path),
+                &config.memory.policy,
+            );
+            let private: Arc<dyn Memory> = Arc::from(wrap_audit(
+                store,
+                &config.data_dir,
+                config.memory.audit_enabled,
+            )?);
+            Some((agent_cfg.continuous.owner(agent_alias), private))
+        } else {
+            None
+        };
+        return Ok(wrap_personal_pipeline(audited, &config.memory, personal));
     }
 
     // None branch: nothing to scope, no agents-table lookup needed. Still
@@ -1185,8 +1210,30 @@ pub async fn create_memory_for_agent(
         });
     }
 
+    // These stores already enforce a backend-side agent partition but
+    // lack native private rows. Use a reserved, non-configurable alias,
+    // with no sibling grants. SQLite and Lucid use native private rows.
+    use zeroclaw_api::attribution::{MemoryKind, Role};
+    let personal = if agent_cfg.continuous.enabled
+        && matches!(
+            inner_arc.role(),
+            Role::Memory(MemoryKind::Postgres | MemoryKind::Qdrant)
+        ) {
+        let key = agent_cfg.continuous.memory_session(agent_alias);
+        let id = inner_arc
+            .ensure_agent_uuid(&format!("continuous:{key}"))
+            .await?;
+        let private: Arc<dyn Memory> = Arc::new(AgentScopedMemory::new(inner_arc.clone(), id, []));
+        Some((agent_cfg.continuous.owner(agent_alias), private))
+    } else {
+        None
+    };
     let scoped = AgentScopedMemory::new_with_grants(inner_arc, bound_id, grants);
-    Ok(wrap_in_retrieval_pipeline(Arc::new(scoped), &config.memory))
+    Ok(wrap_personal_pipeline(
+        Arc::new(scoped),
+        &config.memory,
+        personal,
+    ))
 }
 
 /// Factory: create an optional response cache from config.
@@ -3009,6 +3056,60 @@ url = "http://localhost:6333"
             config_path: tmp.path().join("config.toml"),
             agents,
             ..zeroclaw_config::schema::Config::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn continuous_owner_shares_across_handles_without_exposing_the_workspace() {
+        use zeroclaw_config::multi_agent::MemoryBackendKind;
+        for backend in [MemoryBackendKind::Sqlite, MemoryBackendKind::Markdown] {
+            let tmp = TempDir::new().unwrap();
+            let mut cfg = agent_config(&tmp);
+            let agent = cfg.agents.get_mut("ops").unwrap();
+            agent.memory.backend = backend;
+            agent.continuous.enabled = true;
+            agent.continuous.principal = "user:owner".into();
+            let scope = agent.continuous.owner("ops");
+            let session = agent.continuous.memory_session("ops");
+            let first = create_memory_for_agent(&cfg, "ops", None).await.unwrap();
+            let second = create_memory_for_agent(&cfg, "ops", None).await.unwrap();
+            let terminal =
+                PrincipalPlaneMemory::for_conversation(first, scope.clone(), session.clone());
+            let phone =
+                PrincipalPlaneMemory::for_conversation(second.clone(), scope.clone(), session);
+            terminal
+                .store(
+                    "colour",
+                    "malachite",
+                    MemoryCategory::Core,
+                    Some("terminal"),
+                )
+                .await
+                .unwrap();
+            let facts = phone
+                .recall("malachite", 5, Some("phone"), None, None)
+                .await
+                .unwrap();
+            assert!(
+                facts.iter().any(|f| f.content.contains("malachite")),
+                "{}",
+                phone.name()
+            );
+            assert!(
+                second
+                    .recall("malachite", 5, None, None, None)
+                    .await
+                    .unwrap()
+                    .is_empty()
+            );
+            let mut other = scope;
+            other.principal_id = "user:other".into();
+            assert!(
+                second
+                    .recall_for_principal(&other, "malachite", 5, None, None, None)
+                    .await
+                    .map_or(true, |v| v.is_empty())
+            );
         }
     }
 
