@@ -4541,6 +4541,11 @@ impl<'de> Deserialize<'de> for DelegateTargetConfig {
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 #[prefix = "delegate_agent"]
 pub struct AliasedAgentConfig {
+    /// Personal conversation shared across explicitly authorized transports.
+    #[tab(General)]
+    #[serde(default)]
+    #[nested]
+    pub continuous: crate::continuous::ContinuousConfig,
     /// Whether this agent is active. Set false to disable without removing the definition.
     #[tab(General)]
     #[serde(default = "default_true")]
@@ -4741,6 +4746,7 @@ pub struct AliasedAgentConfig {
 impl Default for AliasedAgentConfig {
     fn default() -> Self {
         Self {
+            continuous: Default::default(),
             enabled: true,
             channels: Vec::new(),
             model_provider: crate::providers::ModelProviderRef::default(),
@@ -25643,6 +25649,9 @@ impl Config {
     /// Called after TOML deserialization and env-override application to catch
     /// obviously invalid values early instead of failing at arbitrary runtime points.
     pub fn validate(&self) -> Result<()> {
+        for agent in self.agents.values() {
+            agent.continuous.validate()?;
+        }
         validate_memory_rerank_config(&self.memory)?;
         self.cost.rates.validate()?;
 

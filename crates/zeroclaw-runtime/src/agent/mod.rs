@@ -3,6 +3,7 @@ pub mod agent;
 pub(crate) mod approval_bridge;
 pub mod classifier;
 pub mod context_analyzer;
+pub mod continuous;
 pub mod cost;
 pub mod dispatcher;
 pub mod eval;

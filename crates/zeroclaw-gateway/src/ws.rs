@@ -2142,6 +2142,11 @@ async fn process_chat_message(
         tokio::sync::mpsc::channel::<zeroclaw_runtime::agent::SteeringInput>(32);
 
     let content_owned = content.to_string();
+    let continuous = zeroclaw_runtime::agent::continuous::Binding::principal(
+        &state.config.read(),
+        &turn_alias,
+        session.as_ref().map(|watch| watch.principal_id()),
+    );
     let session_key_owned = session_key.to_string();
     // The shared Agent turn boundary owns safeguard attribution and returns it
     // alongside the undecorated transcript. This transport only renders the
@@ -2164,7 +2169,8 @@ async fn process_chat_message(
                 zeroclaw_runtime::agent::cost::TOOL_LOOP_COST_TRACKING_CONTEXT.scope(
                     cost_tracking_context.clone(),
                     agent
-                        .turn_streamed_with_steering_state(
+                        .turn_streamed_with_conversation(
+                            continuous,
                             &content_owned,
                             event_tx,
                             Some(cancel_token.as_ref().clone()),

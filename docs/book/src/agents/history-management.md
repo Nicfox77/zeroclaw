@@ -181,3 +181,93 @@ Tool-result length limits are separate. `max_tool_result_chars` bounds an
 individual result when it is recorded; it does not trim conversation history.
 Provider-side context enforcement is also separate, though a provider overflow
 can trigger the runtime's reactive token-budget trim.
+
+## Continuous personal conversation
+
+An agent can use one ongoing conversation across selected private channels
+and the terminal. A question asked on one linked device can refer to the
+answer you just received on another. Each device keeps its own reply routing,
+authentication, local transcript and tool permissions.
+
+This feature is off by default. Use it only for identities belonging to the
+same person. Every linked identity can learn information from the entire
+shared conversation, including earlier turns from before that identity was
+linked. A display name or a channel allowlist by itself never joins histories.
+
+### Link the owner
+
+Add the following settings to an existing agent. Replace the example names
+and IDs with the verified identities for that installation. Omit bindings
+you do not need. Channel routing and access checks still apply.
+
+```toml
+[agents.assistant.continuous]
+enabled = true
+terminal = true
+principal = "user:example"
+history_tokens = 16000
+summary_share = 0.15
+trigger_ratio = 0.8
+max_card_tokens = 1000
+timeout_secs = 60
+
+[agents.assistant.continuous.channels]
+"telegram.personal" = "123456789"
+```
+
+- `terminal` includes interactive CLI prompts, one-shot operator prompts and
+  the local daemon operator verified by peer credentials.
+- `principal` matches the authenticated owner of an RPC Chat session or a
+  signed-in dashboard chat. Leave it empty to exclude those identities.
+- The channels table maps a configured channel instance to the exact private
+  reply destination. Telegram requires the numeric user ID to match the chat.
+  Adapters without a platform sender ID must independently confirm that the
+  destination is a direct message. Unverified destinations stay isolated.
+- Voice notes and live call utterances can join through the same contact
+  binding when the adapter supplies that identity. The adapter keeps its own
+  call interruption and delivery identifiers. Passive events, group messages,
+  ordinary threads, cron, delegated work and Code sessions stay separate.
+
+The CLI and daemon must use the same data directory and agent alias.
+Two simultaneous linked turns wait for each other, including across processes.
+A new local session still draws on the continuous history. Disabling the
+feature restores separate context on the next configuration load.
+
+### How the rolling deck works
+
+ZeroClaw keeps completed user questions and final replies in SQLite under
+`continuous/<agent hash>/conversation.db` in the data directory. The archive
+starts with the first linked exchange. It does not import earlier sessions.
+Media markers become placeholders. System prompts, tool traces and injected
+long-term memories are excluded. The configured memory backend can still
+retrieve relevant facts independently of the deck.
+
+The history allowance is capped at half of the selected route's context
+budget, leaving room for the current question, system text, tools and output.
+With the example settings and enough capacity, the deck gets 2,400 estimated
+tokens and recent exchanges get 13,600. At 10,880 estimated recent tokens,
+the next linked turn asks the model to summarize an older range of exchanges.
+This can add latency before the reply. Each card covers a separate range of
+turn IDs. Earlier summaries are never fed into the next summary request.
+
+The newest cards and most recent complete exchanges fit within their separate
+allowances. When a card rotates out, its original messages remain on disk.
+An exchange larger than the entire recent allowance can be summarized from
+a labeled excerpt. On timeout, failure or oversized output, the cursor stays
+put for retry and the newest fitting exchanges remain available. Normal model
+capacity safeguards still apply to each request.
+
+### Verify and manage the archive
+
+1. Ask `zeroclaw agent -a assistant -m "Remember the example project name Juniper"`.
+2. Ask the linked direct chat for the example project name, then restart the
+   daemon and follow up from the terminal.
+3. Verify that an unrelated sender receives no shared context. Use temporary
+   test identities and synthetic data for this check.
+
+Treat the archive and backups as sensitive. It stores plaintext and grows
+with usage. Clearing a channel or deleting an RPC session leaves this
+separate archive intact. To start over, stop all writers, move the agent's
+archive directory including SQLite sidecar files to protected storage and
+restart. The directory name is the lowercase SHA-256 hex digest of the agent
+alias. Changing long-term memory backends leaves the archive in place.

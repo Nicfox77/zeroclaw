@@ -7,6 +7,7 @@ pub mod autonomy;
 pub mod browse;
 pub mod builtin_tools;
 pub mod comment_writer;
+pub mod continuous;
 pub mod cost;
 pub mod domain_matcher;
 pub mod env_overrides;

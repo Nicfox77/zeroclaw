@@ -9987,6 +9987,38 @@ async fn process_channel_message_body(
     // within the context budget
     collapse_inline_image_payloads(&mut prior_turns);
 
+    let direct_message = target_channel
+        .as_ref()
+        .map(|c| c.is_direct_message(&msg))
+        .unwrap_or(false);
+    let binding = zeroclaw_runtime::agent::continuous::Binding::channel(
+        &ctx.live_config.read(),
+        &ctx.agent_alias,
+        &msg,
+        direct_message,
+    );
+    let continuous = match Box::pin(zeroclaw_runtime::agent::continuous::Turn::begin(
+        binding,
+        active_model_provider.as_ref(),
+        &route.model,
+        context_limits,
+    ))
+    .await
+    {
+        Ok(turn) => turn,
+        Err(_) => {
+            zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "continuous_history_unavailable"
+            );
+            return;
+        }
+    };
+    if let Some(turn) = &continuous {
+        prior_turns = turn.prior.clone();
+        prior_turns.push(ChatMessage::user(&timestamped_content));
+    }
     let is_group_chat = is_group_reply_target(&msg.reply_target);
     let mut memory_sessions: Vec<Option<String>> = sender_memory_session_ids(&msg, &history_key)
         .into_iter()
@@ -10091,6 +10123,9 @@ async fn process_channel_message_body(
         Some(flag) => flag,
         None => resolve_cold_crumb_provenance(ctx.session_store.as_deref(), &history_key, &history),
     };
+    if continuous.is_some() {
+        history_has_trim_breadcrumb = false;
+    }
     let crumb_present_before_loop = history_has_trim_breadcrumb;
     // Unused by this channel path: the pre-injection raw turn content is
     // already captured and restored wholesale below (`outgoing_user_turn_raw_content`
@@ -10126,10 +10161,6 @@ async fn process_channel_message_body(
     };
 
     // ── Reply-intent precheck ────────────────────────────────────────
-    let direct_message = target_channel
-        .as_ref()
-        .map(|c| c.is_direct_message(&msg))
-        .unwrap_or(false);
     let precheck = &ctx.agent_cfg.precheck;
     let classifier_intent = ::zeroclaw_log::scope!(
         category: "channel",
@@ -10999,17 +11030,18 @@ async fn process_channel_message_body(
     // Attribute the closing event to the final route and attach aggregate
     // usage. Explicit completion records the normal duration; the guard's
     // `Drop` path supplies the same matched end on panic or early unwind.
-    let history_resync_failed = resync_history_after_trim_or_evict_cache(
-        ctx.as_ref(),
-        &history_key,
-        &history,
-        history_has_trim_breadcrumb,
-        crumb_present_before_loop,
-        prior_turns_len_before_loop,
-        &known_prefix,
-        outgoing_user_turn_raw_content.as_deref(),
-        outgoing_user_turn_composed_content.as_deref(),
-    );
+    let history_resync_failed = continuous.is_none()
+        && resync_history_after_trim_or_evict_cache(
+            ctx.as_ref(),
+            &history_key,
+            &history,
+            history_has_trim_breadcrumb,
+            crumb_present_before_loop,
+            prior_turns_len_before_loop,
+            &known_prefix,
+            outgoing_user_turn_raw_content.as_deref(),
+            outgoing_user_turn_composed_content.as_deref(),
+        );
 
     let turn_tokens_used = cost_tracking_context.as_ref().and_then(|ctx| {
         let usage = ctx.snapshot_turn_usage();
@@ -11272,6 +11304,18 @@ async fn process_channel_message_body(
             // The runtime commits this candidate only after semantic acceptance.
             // This renderer must therefore receive only the final accepted route.
             let history_response = delivered_response.clone();
+            if let Some(turn) = continuous
+                && turn
+                    .finish(&autosave_content, &history_response)
+                    .await
+                    .is_err()
+            {
+                zeroclaw_log::record!(
+                    WARN,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                    "continuous_commit_failed"
+                );
+            }
             let (model_notice, provider_footer) = {
                 let live = ctx.live_config.read();
                 (
@@ -30360,6 +30404,79 @@ BTC is currently around $65,000 based on latest tool output."#
         fn alias(&self) -> &str {
             "HistoryCaptureModelProvider"
         }
+    }
+
+    #[tokio::test]
+    async fn continuous_telegram_then_simplex_call_share_context_but_not_other_contacts() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let mut agent = zeroclaw_config::schema::AliasedAgentConfig::default();
+        agent.continuous.enabled = true;
+        agent
+            .continuous
+            .channels
+            .insert("telegram.bot".into(), "42".into());
+        agent
+            .continuous
+            .channels
+            .insert("simplex.phone".into(), "17".into());
+        config.agents.insert("test-agent".into(), agent.clone());
+        let provider = Arc::new(HistoryCaptureModelProvider::default());
+        let ctx = test_runtime_ctx_with_config_agent_and_provider_ref(
+            Arc::new(RecordingChannel::default()),
+            provider.clone(),
+            config,
+            agent,
+            "test-provider",
+            None,
+        );
+        for (channel, alias, id, content, voice) in [
+            (
+                "telegram",
+                "bot",
+                "42",
+                "Remember the citrine appointment",
+                false,
+            ),
+            ("simplex", "phone", "17", "When is it?", true),
+            ("simplex", "phone", "18", "What was said?", false),
+        ] {
+            let msg = zeroclaw_api::channel::ChannelMessage {
+                channel: channel.into(),
+                channel_alias: Some(alias.into()),
+                id: format!("turn-{id}"),
+                sender: id.into(),
+                platform_sender_id: Some(id.into()),
+                reply_target: id.into(),
+                content: content.into(),
+                timestamp: 1,
+                voice_origin: voice,
+                thread_ts: voice.then(|| "call-scope".into()),
+                interruption_scope_id: voice.then(|| "call-id".into()),
+                ..Default::default()
+            };
+            process_channel_message(ctx.clone(), msg, CancellationToken::new()).await;
+        }
+        let calls = provider.calls.lock().unwrap();
+        assert_eq!(calls.len(), 3);
+        assert!(
+            calls[1]
+                .iter()
+                .any(|(role, text)| role == "user" && text.contains("citrine appointment"))
+        );
+        assert!(
+            calls[1]
+                .iter()
+                .any(|(role, text)| role == "assistant" && text.contains("response-1"))
+        );
+        assert!(
+            !calls[2]
+                .iter()
+                .any(|(_, text)| text.contains("citrine appointment"))
+        );
     }
 
     #[tokio::test]

@@ -2408,6 +2408,16 @@ pub async fn run_with_capability_source(
                 format!("{context}[{now}] {effective_msg}")
             };
 
+            let linked = (origin == TurnOrigin::Interactive)
+                .then(|| super::continuous::Binding::terminal(&config, agent_alias))
+                .flatten();
+            let continuous = Box::pin(super::continuous::Turn::begin(
+                linked,
+                model_provider.as_ref(),
+                &model_name,
+                context_limits,
+            ))
+            .await?;
             let mut history = vec![
                 ChatMessage::system(&system_prompt),
                 ChatMessage::user(&enriched),
@@ -2417,6 +2427,9 @@ pub async fn run_with_capability_source(
                 .or_else(|| {
                     ExecutionTreeBudget::from_limit(agent.resolved.max_execution_tree_iterations)
                 });
+            if let Some(turn) = &continuous {
+                history.splice(1..1, turn.prior.iter().cloned());
+            }
             // One-shot transcript: no prior trim ran, so no crumb exists.
             let mut history_has_trim_breadcrumb = false;
 
@@ -2614,6 +2627,11 @@ pub async fn run_with_capability_source(
                 }
             }
 
+            if let Some(turn) = continuous
+                && !response.trim().is_empty()
+            {
+                turn.finish(&effective_msg, &response).await?;
+            }
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
             if construction == crate::composition::RegistryConstruction::NativeCompat
@@ -3038,6 +3056,21 @@ pub async fn run_with_capability_source(
                     format!("{context}[{now}] {effective_input}")
                 };
 
+                let linked = (origin == TurnOrigin::Interactive)
+                    .then(|| super::continuous::Binding::terminal(&config, agent_alias))
+                    .flatten();
+                let continuous = Box::pin(super::continuous::Turn::begin(
+                    linked,
+                    model_provider.as_ref(),
+                    &model_name,
+                    context_limits,
+                ))
+                .await?;
+                if let Some(turn) = &continuous {
+                    history.retain(|m| m.role == "system");
+                    history.extend_from_slice(&turn.prior);
+                    history_has_trim_breadcrumb = false;
+                }
                 history.push(ChatMessage::user(&enriched));
                 let execution_tree_budget = ExecutionTreeBudget::current()
                     .map(|budget| budget.child())
@@ -3410,6 +3443,15 @@ pub async fn run_with_capability_source(
                 drop(delta_tx);
                 let _ = consumer_handle.await;
 
+                let save_local_history = continuous.is_none();
+                if let Some(turn) = continuous {
+                    // Keep the shared projection out of the ordinary CLI session file.
+                    history.retain(|m| m.role == "system");
+                    history_has_trim_breadcrumb = false;
+                    if !response.trim().is_empty() {
+                        turn.finish(&effective_input, &response).await?;
+                    }
+                }
                 final_output = response;
                 if content_was_streamed.load(std::sync::atomic::Ordering::Relaxed) {
                     println!();
@@ -3477,7 +3519,7 @@ pub async fn run_with_capability_source(
                     sys_msg.content.clone_from(&base_system_prompt);
                 }
 
-                if let Some(path) = session_state_file.as_deref() {
+                if save_local_history && let Some(path) = session_state_file.as_deref() {
                     save_interactive_session_history_with_crumb(
                         path,
                         &history,

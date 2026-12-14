@@ -5108,14 +5108,62 @@ impl Agent {
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
-        let mut steering = CloseSteeringOnExit(steering_rx);
-        self.turn_streamed_with_steering_body(
+        self.turn_streamed_with_conversation(
+            None,
             user_message,
             event_tx,
             cancel_token,
-            steering.0.as_deref_mut(),
+            steering_rx,
         )
         .await
+    }
+
+    /// Only transports with an authenticated owner can supply a binding.
+    pub async fn turn_streamed_with_conversation(
+        &mut self,
+        binding: Option<super::continuous::Binding>,
+        user_message: &str,
+        event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
+        cancel_token: Option<tokio_util::sync::CancellationToken>,
+        steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
+    ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let mut steering = CloseSteeringOnExit(steering_rx);
+        // Resolving context limits can consult the provider before turn routing.
+        let continuous = if binding.is_some() {
+            Box::pin(super::continuous::Turn::begin(
+                binding,
+                self.model_provider.as_ref(),
+                &self.model_name,
+                self.context_limits(),
+            ))
+            .await
+            .map_err(|error| StreamedTurnError {
+                error,
+                committed_response: String::new(),
+                new_messages: Vec::new(),
+            })?
+        } else {
+            None
+        };
+        let result = self
+            .turn_streamed_with_steering_body(
+                continuous.as_ref().map(|turn| turn.prior.as_slice()),
+                user_message,
+                event_tx,
+                cancel_token,
+                steering.0.as_deref_mut(),
+            )
+            .await;
+        if let (Some(turn), Ok(success)) = (continuous, &result)
+            && turn.finish(user_message, &success.response).await.is_err()
+        {
+            zeroclaw_log::record!(
+                WARN,
+                zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                "continuous_commit_failed"
+            );
+        }
+        result
     }
 
     /// Body of [`Self::turn_streamed_with_steering_state`]. The successful
@@ -5123,6 +5171,7 @@ impl Agent {
     /// exit relies on the wrapper's guard.
     async fn turn_streamed_with_steering_body(
         &mut self,
+        shared_history: Option<&[ChatMessage]>,
         user_message: &str,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
@@ -5213,7 +5262,9 @@ impl Agent {
             .await;
 
         let active_dispatcher = {
-            let base_provider_messages = self.tool_dispatcher.to_provider_messages(&self.history);
+            let mut base_provider_messages =
+                self.tool_dispatcher.to_provider_messages(&self.history);
+            super::continuous::project_prior(&mut base_provider_messages, shared_history);
             let resolved = zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
                 attempt_allowlist.clone(),
                 async {
@@ -5285,7 +5336,8 @@ impl Agent {
             }
         };
 
-        let provider_messages = active_dispatcher.to_provider_messages(&self.history);
+        let mut provider_messages = active_dispatcher.to_provider_messages(&self.history);
+        super::continuous::project_prior(&mut provider_messages, shared_history);
         let cache_key = self.response_cache_key_for_messages(
             &provider_messages,
             &effective_model,
@@ -5336,7 +5388,8 @@ impl Agent {
         let mut streamed_original_crumb = self.history_has_trim_breadcrumb;
         // Seed raw-transcript crumb provenance from the structured history's
         // owner-tracked state (the conversion preserves the crumb position).
-        let mut loop_history_crumb_present = self.history_has_trim_breadcrumb;
+        let mut loop_history_crumb_present =
+            shared_history.is_none() && self.history_has_trim_breadcrumb;
         let mut loop_injected_memory_preamble: Option<super::turn::MemoryPreamble> = None;
         let user_msg_for_loop: Vec<ChatMessage> = provider_messages[split_idx..].to_vec();
         // Track total canonical ChatMessage length so prefix detection is not
@@ -5650,8 +5703,9 @@ impl Agent {
             // `total_canonical_len` tracks the ChatMessage length of all canonical so far,
             // so prefix_len = loop_history.len() - total_canonical_len.
             let new_prefix_len = loop_history.len().saturating_sub(total_canonical_len);
-            if new_prefix_len != streamed_original_loop_history_len
-                || loop_history_crumb_present != streamed_original_crumb
+            if shared_history.is_none()
+                && (new_prefix_len != streamed_original_loop_history_len
+                    || loop_history_crumb_present != streamed_original_crumb)
             {
                 // The prefix was trimmed (old turns dropped or crumb inserted).
                 // Rebuild durable history from the authoritative loop_history
@@ -9996,6 +10050,84 @@ mod tests {
                 api_key: None,
             },
         ]
+    }
+
+    #[tokio::test]
+    async fn continuous_streamed_turn_reads_terminal_prefix_without_copying_it_to_session() {
+        use crate::agent::continuous::{Binding, Turn};
+        let dir = tempfile::tempdir().unwrap();
+        let mut config = zeroclaw_config::schema::Config {
+            data_dir: dir.path().into(),
+            ..Default::default()
+        };
+        let mut profile = zeroclaw_config::schema::AliasedAgentConfig::default();
+        profile.continuous.enabled = true;
+        profile.continuous.principal = "user:fixture".into();
+        profile.continuous.terminal = true;
+        config.agents.insert("fixture".into(), profile);
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let provider = Box::new(TranscriptCaptureModelProvider {
+            alias: "fixture".into(),
+            responses: Mutex::new(vec![]),
+            seen_messages: seen.clone(),
+        });
+        let start = Turn::begin(
+            Binding::terminal(&config, "fixture"),
+            provider.as_ref(),
+            "fixture",
+            zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(4096),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        start
+            .finish("terminal-secret", "terminal-answer")
+            .await
+            .unwrap();
+        let memory_cfg = zeroclaw_config::schema::MemoryConfig {
+            backend: "none".into(),
+            ..Default::default()
+        };
+        let mut agent = Agent::builder()
+            .model_provider(provider)
+            .model_provider_name("fixture".into())
+            .tools(crate::tools::scoped::ScopedToolRegistry::from_raw_for_test(
+                vec![],
+            ))
+            .memory(Arc::from(
+                zeroclaw_memory::create_memory(&memory_cfg, dir.path(), None).unwrap(),
+            ))
+            .observer(Arc::from(crate::observability::NoopObserver {}))
+            .tool_dispatcher(Box::new(NativeToolDispatcher))
+            .workspace_dir(dir.path().into())
+            .model_name("fixture".into())
+            .build()
+            .unwrap();
+        agent.seed_history(&[
+            ChatMessage::user("stale local question"),
+            ChatMessage::assistant("stale local reply"),
+        ]);
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let result = agent
+            .turn_streamed_with_conversation(
+                Binding::principal(&config, "fixture", Some("user:fixture")),
+                "chat follow-up",
+                tx,
+                None,
+                None,
+            )
+            .await;
+        assert!(result.is_ok());
+        let snapshots = seen.lock();
+        let prompt = &snapshots[0];
+        assert!(prompt.iter().any(|m| m.content.contains("terminal-secret")));
+        assert!(!prompt.iter().any(|m| m.content.contains("stale local")));
+        assert!(prompt.last().unwrap().content.contains("chat follow-up"));
+        assert!(
+            !zeroclaw_providers::durable_chat_messages(agent.history())
+                .iter()
+                .any(|m| m.content.contains("terminal-secret"))
+        );
     }
 
     struct TranscriptCaptureModelProvider {

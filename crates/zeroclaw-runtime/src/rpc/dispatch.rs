@@ -7234,7 +7234,35 @@ impl RpcDispatcher {
             }
             Ok(guard)
         };
-        let turn = crate::rpc::turn::execute_turn_prepared(
+        let continuous = if matches!(chat_mode, crate::rpc::types::ChatMode::Chat)
+            && self
+                .ctx
+                .config
+                .read()
+                .agent(&agent_alias)
+                .is_some_and(|a| a.continuous.enabled)
+            && let Some(owner) = self.ctx.sessions.session_owner_principal(sid).await
+            && owner == self.owner_principal_id()
+        {
+            use crate::agent::continuous::Binding;
+            let config = self.ctx.config.read();
+            if owner.is_none()
+                && self.transport_kind == crate::rpc::transport::TransportKind::Local
+                && self.auth.as_ref().is_some_and(|auth| {
+                    auth.principal.id.as_str()
+                        == zeroclaw_api::principal::PrincipalId::SHARED_OPERATOR
+                        && auth.principal.auth_method
+                            == zeroclaw_api::principal::AuthMethod::Peercred
+                })
+            {
+                Binding::terminal(&config, &agent_alias)
+            } else {
+                Binding::principal(&config, &agent_alias, owner.as_deref())
+            }
+        } else {
+            None
+        };
+        let turn = crate::rpc::turn::execute_turn_prepared_with_conversation(
             agent,
             prompt.clone(),
             cancel.clone(),
@@ -7249,6 +7277,7 @@ impl RpcDispatcher {
             self.connection_activity.clone(),
             Some(steering_rx),
             None,
+            continuous,
             (prepare, move |event| {
                 let rpc = rpc.clone();
                 let sid = sid_owned.clone();

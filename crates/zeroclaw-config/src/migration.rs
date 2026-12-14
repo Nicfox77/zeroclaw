@@ -1085,6 +1085,7 @@ const V3_AGENT_FIELDS: &[&str] = &[
     "acp_enable_mcp",
     "channels",
     "classifier_provider",
+    "continuous",
     "cron_jobs",
     "delegate_same_risk_profile",
     "delegates",
