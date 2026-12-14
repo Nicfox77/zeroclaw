@@ -159,6 +159,8 @@ impl Archive {
             CREATE TABLE IF NOT EXISTS turns(
                 id INTEGER PRIMARY KEY, source TEXT NOT NULL, created TEXT DEFAULT CURRENT_TIMESTAMP,
                 request TEXT NOT NULL, reply TEXT NOT NULL);
+            CREATE TABLE IF NOT EXISTS maintenance(
+                id INTEGER PRIMARY KEY CHECK(id=1), completed_day TEXT NOT NULL);
             CREATE TABLE IF NOT EXISTS cards(
                 first_turn INTEGER NOT NULL, last_turn INTEGER PRIMARY KEY, summary TEXT NOT NULL);")?;
         Ok(Some(Self { _lease: lease, db }))
@@ -202,7 +204,7 @@ impl Archive {
     }
     // Only page through the oldest uncovered prefix that fits one summary
     // request. Never summarize a summary or split a user/assistant exchange.
-    fn candidate(&self, b: &Budget) -> Result<Option<(i64, i64, String)>> {
+    fn candidate(&self, b: &Budget, full: bool) -> Result<Option<(i64, i64, String)>> {
         let first = self.through()? + 1;
         let mut q = self.db.prepare(
             "SELECT id,created,source,request,reply FROM turns WHERE id>=?1 ORDER BY id",
@@ -231,7 +233,10 @@ impl Archive {
                 used = tokens;
                 break;
             }
-            if used < b.trigger.div_ceil(2) && used + tokens <= b.raw {
+            if full && used + tokens > b.raw {
+                break;
+            }
+            if (full || used < b.trigger.div_ceil(2)) && used + tokens <= b.raw {
                 input.push_str(&serde_json::to_string(&(
                     id,
                     &pair[0].content,
@@ -241,17 +246,18 @@ impl Archive {
                 last = id;
             }
             used += tokens;
-            if used >= b.trigger && id > last {
+            if !full && used >= b.trigger && id > last {
                 break;
             }
         }
-        Ok((used >= b.trigger
-            && last >= first
-            && self.db.query_row(
-                "SELECT EXISTS(SELECT 1 FROM turns WHERE id>?1)",
-                [last],
-                |r| r.get::<_, bool>(0),
-            )?)
+        Ok((last >= first
+            && (full
+                || (used >= b.trigger
+                    && self.db.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM turns WHERE id>?1)",
+                        [last],
+                        |r| r.get::<_, bool>(0),
+                    )?)))
         .then_some((first, last, input)))
     }
     fn project(&self, b: &Budget) -> Result<Vec<ChatMessage>> {
@@ -569,6 +575,143 @@ impl Pressure {
     }
 }
 
+/// Drain only original, uncovered pairs. Summary cards are never fed back
+/// into the summarizer. The cursor is committed separately for each card.
+async fn drain(
+    mut archive: Archive,
+    policy: &ContinuousConfig,
+    budget: Budget,
+    provider: &dyn ModelProvider,
+    model: &str,
+    day: Option<String>,
+) -> Result<()> {
+    ensure!(
+        budget.raw > 64 && budget.deck >= 112,
+        "continuous_budget_too_small"
+    );
+    loop {
+        let (next, advanced) =
+            Turn::compact(archive, policy, budget, provider, model, true).await?;
+        archive = next;
+        if !advanced {
+            break;
+        }
+    }
+    tokio::task::spawn_blocking(move || -> Result<()> {
+        let last: i64 = archive
+            .db
+            .query_row("SELECT coalesce(max(id),0) FROM turns", [], |r| r.get(0))?;
+        ensure!(
+            last == archive.through()?,
+            "continuous_compaction_incomplete"
+        );
+        if let Some(day) = day {
+            archive
+                .db
+                .execute("INSERT OR REPLACE INTO maintenance VALUES(1,?1)", [day])?;
+        }
+        Ok(())
+    })
+    .await?
+}
+
+pub async fn compact_now(config: &Config, alias: &str, day: Option<String>) -> Result<()> {
+    let binding = Binding::new(config, alias, "maintenance".into(), |_| true)
+        .ok_or_else(|| anyhow::Error::msg("continuous_disabled"))?;
+    binding.policy.validate()?;
+    let path = binding.path;
+    let previous = day.clone();
+    let archive = tokio::task::spawn_blocking(move || -> Result<_> {
+        if !path.join("conversation.db").is_file() {
+            return Ok(None);
+        }
+        let archive = Archive::open(&path)?.ok_or_else(|| anyhow::Error::msg("continuous_busy"))?;
+        if let Some(today) = previous
+            && archive.db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM maintenance WHERE completed_day=?1)",
+                [today],
+                |r| r.get::<_, bool>(0),
+            )?
+        {
+            return Ok(None);
+        }
+        Ok(Some(archive))
+    })
+    .await??;
+    let Some(archive) = archive else {
+        return Ok(());
+    };
+    let agent = config
+        .agent(alias)
+        .ok_or_else(|| anyhow::Error::msg("continuous_agent_missing"))?;
+    let (family, _, _) = config
+        .resolved_model_provider_for_agent(alias)
+        .ok_or_else(|| anyhow::Error::msg("continuous_provider_missing"))?;
+    let resolved = zeroclaw_providers::create_model_provider_from_ref_with_model(
+        config,
+        agent.model_provider.as_str(),
+    )?;
+    let model = resolved
+        .model
+        .ok_or_else(|| anyhow::Error::msg("continuous_model_missing"))?;
+    let budget = Budget::new(
+        &binding.policy,
+        config.resolved_context_limits_for_route(alias, family, &model),
+    );
+    drain(
+        archive,
+        &binding.policy,
+        budget,
+        resolved.provider.as_ref(),
+        &model,
+        day,
+    )
+    .await
+}
+
+fn nightly_due(policy: &ContinuousConfig, now: chrono::NaiveTime) -> bool {
+    policy.enabled
+        && policy.nightly_full_compaction
+        && chrono::NaiveTime::parse_from_str(&policy.nightly_at, "%H:%M")
+            .is_ok_and(|start| (0..3600).contains(&(now - start).num_seconds()))
+}
+
+pub(crate) async fn maintenance(live: zeroclaw_config::live::LiveConfigHandle) {
+    let mut tick = tokio::time::interval(Duration::from_secs(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tick.tick().await;
+        let now = chrono::Local::now();
+        let aliases = live
+            .read()
+            .agents
+            .iter()
+            .filter(|(_, a)| a.enabled && nightly_due(&a.continuous, now.time()))
+            .map(|(k, _)| k.clone())
+            .collect::<Vec<_>>();
+        for alias in aliases {
+            let config = Box::new(live.read().clone());
+            if config
+                .agent(&alias)
+                .is_some_and(|a| nightly_due(&a.continuous, now.time()))
+                && Box::pin(compact_now(
+                    &config,
+                    &alias,
+                    Some(now.date_naive().to_string()),
+                ))
+                .await
+                .is_err()
+            {
+                zeroclaw_log::record!(
+                    WARN,
+                    zeroclaw_log::Event::new(module_path!(), zeroclaw_log::Action::Note),
+                    "continuous_nightly_deferred"
+                );
+            }
+        }
+    }
+}
+
 pub struct Turn {
     archive: Archive,
     source: String,
@@ -652,7 +795,14 @@ impl Turn {
             budget.trigger = 1;
         }
         Ok(zeroclaw_spawn::spawn!(async move {
-            let work = Self::compact(archive, pressure.policy, budget, provider, model);
+            let work = Self::compact(
+                archive,
+                &pressure.policy,
+                budget,
+                provider.as_ref(),
+                &model,
+                false,
+            );
             if zeroclaw_providers::reliable::scope_provider_attempt_allowlist(
                 pressure.allowed.get().cloned(),
                 work,
@@ -671,13 +821,14 @@ impl Turn {
 
     async fn compact(
         archive: Archive,
-        policy: ContinuousConfig,
+        policy: &ContinuousConfig,
         budget: Budget,
-        provider: Arc<dyn ModelProvider>,
-        model: String,
-    ) -> Result<()> {
+        provider: &dyn ModelProvider,
+        model: &str,
+        full: bool,
+    ) -> Result<(Archive, bool)> {
         let (mut archive, candidate) = tokio::task::spawn_blocking(move || -> Result<_> {
-            let candidate = archive.candidate(&budget)?;
+            let candidate = archive.candidate(&budget, full)?;
             Ok((archive, candidate))
         })
         .await??;
@@ -691,7 +842,7 @@ impl Turn {
             );
             let result = tokio::time::timeout(
                 Duration::from_secs(policy.timeout_secs),
-                provider.chat_with_system(Some(&system), &input, &model, None),
+                provider.chat_with_system(Some(&system), &input, model, None),
             )
             .await;
             if let Ok(Ok(text)) = result
@@ -709,10 +860,11 @@ impl Turn {
             }
         }
         tokio::task::spawn_blocking(move || -> Result<_> {
+            let advanced = card.is_some();
             if let Some((first, last, summary)) = card {
                 archive.install(first, last, &summary, budget.deck)?;
             }
-            Ok(())
+            Ok((archive, advanced))
         })
         .await?
     }
@@ -948,6 +1100,69 @@ mod tests {
         .unwrap()
     }
     #[tokio::test]
+    async fn continuous_nightly_and_manual_drain_preserve_every_source_pair() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut policy = ContinuousConfig {
+            enabled: true,
+            terminal: true,
+            ..Default::default()
+        };
+        let at = chrono::NaiveTime::from_hms_opt(3, 0, 0).unwrap();
+        assert!(!nightly_due(&policy, at));
+        policy.nightly_full_compaction = true;
+        assert!(nightly_due(&policy, at));
+        assert!(!nightly_due(
+            &policy,
+            chrono::NaiveTime::from_hms_opt(2, 59, 59).unwrap()
+        ));
+        let budget = Budget::new(&policy, ResolvedContextLimits::legacy_fallback(4096));
+        let db = Archive::open(dir.path()).unwrap().unwrap();
+        db.append("test", "request", "reply").unwrap();
+        assert!(db.candidate(&budget, false).unwrap().is_none());
+        assert!(
+            drain(
+                db,
+                &policy,
+                budget,
+                &Summarizer,
+                "offline",
+                Some("today".into())
+            )
+            .await
+            .is_err()
+        );
+        let db = Archive::open(dir.path()).unwrap().unwrap();
+        assert_eq!(db.through().unwrap(), 0);
+        drain(
+            db,
+            &policy,
+            budget,
+            &Summarizer,
+            "fixture",
+            Some("today".into()),
+        )
+        .await
+        .unwrap();
+        let db = Archive::open(dir.path()).unwrap().unwrap();
+        assert_eq!(db.through().unwrap(), 1);
+        assert_eq!(
+            db.db
+                .query_row("SELECT reply FROM turns", [], |r| r.get::<_, String>(0))
+                .unwrap(),
+            "reply"
+        );
+        assert_eq!(
+            db.db
+                .query_row("SELECT completed_day FROM maintenance", [], |r| r
+                    .get::<_, String>(0))
+                .unwrap(),
+            "today"
+        );
+        policy.nightly_at = "25:00".into();
+        assert!(policy.validate().is_err());
+    }
+
+    #[tokio::test]
     async fn continuous_memory_follows_direct_voice_and_restores_the_original_handle() {
         use zeroclaw_api::memory_traits::{MemoryCategory, PrincipalScope};
         let dir = tempfile::tempdir().unwrap();
@@ -1110,10 +1325,11 @@ mod tests {
             );
             Turn::compact(
                 Archive::open(&binding.path).unwrap().unwrap(),
-                binding.policy.clone(),
+                &binding.policy,
                 budget,
-                Arc::new(Summarizer),
-                model.into(),
+                &Summarizer,
+                model,
+                false,
             )
             .await
             .unwrap();

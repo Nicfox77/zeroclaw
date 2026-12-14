@@ -543,6 +543,7 @@ fn channel_runtime_scope_label(scope: OverrideScope) -> String {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum ChannelRuntimeCommand {
+    Compact,
     ShowProviders,
     SetProvider(String),
     ShowModel,
@@ -2864,6 +2865,7 @@ fn parse_runtime_command(channel_name: &str, content: &str) -> Option<ChannelRun
 
     match base_command.as_str() {
         // `/new` and bare `/clear` are available on every channel — no model-switch gate.
+        "/compact" if parts.next().is_none() => Some(ChannelRuntimeCommand::Compact),
         "/new" => Some(ChannelRuntimeCommand::NewSession),
         "/clear" => {
             if parts.next().is_none() {
@@ -5478,6 +5480,31 @@ async fn handle_runtime_command_for_delivery(
     }
 
     let response = match command {
+        ChannelRuntimeCommand::Compact => {
+            let config = Box::new(ctx.live_config.read().clone());
+            let admitted = zeroclaw_runtime::agent::continuous::Binding::channel(
+                &config,
+                &ctx.agent_alias,
+                msg,
+                channel.is_direct_message(msg),
+            )
+            .is_some();
+            let key = if !admitted {
+                "channel-compact-unlinked"
+            } else if Box::pin(zeroclaw_runtime::agent::continuous::compact_now(
+                &config,
+                &ctx.agent_alias,
+                None,
+            ))
+            .await
+            .is_ok()
+            {
+                "channel-compact-complete"
+            } else {
+                "channel-compact-retry"
+            };
+            channel_runtime_cli_string(key)
+        }
         ChannelRuntimeCommand::ShowProviders => build_providers_help_response(&current),
         ChannelRuntimeCommand::SetProvider(raw_model_provider) => {
             match resolve_models_command(defaults_snapshot.config.as_ref(), &raw_model_provider) {

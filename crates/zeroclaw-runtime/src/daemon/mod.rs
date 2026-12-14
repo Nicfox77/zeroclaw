@@ -813,6 +813,14 @@ pub async fn run_with_authority(
     // an operator's change reaches the next refresh from either surface
     // without a reload. A reload starts a new generation and re-binds it.
     zeroclaw_providers::pricing::spawn_refresher(live_config.clone());
+    let maintenance_live = live_config.clone();
+    let maintenance_cancel = channels_cancel.clone();
+    handles.push(zeroclaw_spawn::spawn!(async move {
+        tokio::select! {
+            ()=maintenance_cancel.cancelled()=>{},
+            ()=crate::agent::continuous::maintenance(maintenance_live)=>{},
+        }
+    }));
     let inbound_auth = std::sync::Arc::new(
         crate::rpc::auth::RpcInboundAuth::from_config(&config, pairing_guard.clone()).map_err(
             |e| anyhow::Error::msg(format!("building the inbound authentication layer: {e:#}")),

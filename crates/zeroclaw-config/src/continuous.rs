@@ -27,6 +27,10 @@ pub struct ContinuousConfig {
     pub emergency_ratio: f64,
     pub max_card_tokens: usize,
     pub timeout_secs: u64,
+    /// Allow the daemon to compact all remaining unsummarized exchanges once a day.
+    pub nightly_full_compaction: bool,
+    /// Daemon local time (24-hour HH:MM).
+    pub nightly_at: String,
 }
 impl Default for ContinuousConfig {
     fn default() -> Self {
@@ -41,6 +45,8 @@ impl Default for ContinuousConfig {
             emergency_ratio: 0.95,
             max_card_tokens: 1000,
             timeout_secs: 60,
+            nightly_full_compaction: false,
+            nightly_at: "03:00".into(),
         }
     }
 }
@@ -48,6 +54,19 @@ impl ContinuousConfig {
     pub fn validate(&self) -> anyhow::Result<()> {
         if !self.enabled {
             return Ok(());
+        }
+        if self.nightly_full_compaction {
+            anyhow::ensure!(
+                self.nightly_at.len() == 5
+                    && self.nightly_at.as_bytes()[2] == b':'
+                    && self
+                        .nightly_at
+                        .bytes()
+                        .enumerate()
+                        .all(|(i, c)| i == 2 || c.is_ascii_digit())
+                    && chrono::NaiveTime::parse_from_str(&self.nightly_at, "%H:%M").is_ok(),
+                "continuous nightly_at must use HH:MM"
+            );
         }
         anyhow::ensure!(
             self.terminal || !self.principal.is_empty() || !self.channels.is_empty(),

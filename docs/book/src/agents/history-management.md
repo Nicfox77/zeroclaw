@@ -209,6 +209,8 @@ history_tokens = 16000
 summary_share = 0.15
 trigger_ratio = 0.8
 emergency_ratio = 0.95
+nightly_full_compaction = false
+nightly_at = "03:00"
 max_card_tokens = 1000
 timeout_secs = 60
 
@@ -297,6 +299,24 @@ An exchange larger than the entire recent allowance can be summarized from
 a labeled excerpt. On timeout, failure or oversized output, the cursor stays
 put for retry and the newest fitting exchanges remain available. Normal model
 capacity safeguards still apply to each request.
+
+### Manual and nightly compaction
+
+Send `/compact` from a linked direct chat to summarize all remaining complete
+exchanges, including the most recent one. Each card covers original turns.
+The rolling deck keeps its configured limit and the source transcript stays
+in SQLite. Compaction never sends a synthetic user message.
+
+To run the same operation overnight, enable `nightly_full_compaction` and set
+`nightly_at` in the daemon's local time using a 24-hour clock. The daemon
+checks every 30 seconds for the hour after that time, until local midnight
+at the latest. A busy conversation or failed model call can retry in that
+window. SQLite records each completed day so restarting the daemon does not
+repeat the job. No daemon means no scheduled job.
+
+Both operations use the agent's configured model provider and model. They
+can make several model calls and hold the conversation lock while they run.
+Choose a quiet time. If interrupted, the last committed card remains valid.
 
 ### Verify and manage the archive
 
