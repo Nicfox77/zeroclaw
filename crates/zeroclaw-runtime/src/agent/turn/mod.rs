@@ -2559,6 +2559,38 @@ async fn run_tool_call_loop_impl<'a>(
         );
         let dispatch_tokens = |estimated| token_counter.count(estimated);
         let dispatch_token_source = token_counter.source();
+        if let Some(pressure) = &knobs.continuous {
+            pressure.restrict_provider(knobs.provider_attempt_allowlist.as_ref());
+        }
+        if let Some(pressure) = &knobs.continuous
+            && !hook_structural_mutation
+        {
+            let preparation = Box::pin(pressure.prepare(
+                turn_state.history,
+                &mut provider_request_messages,
+                &mut prepared_source_rows,
+                trim_budget,
+                |rows| {
+                    let estimate =
+                        crate::agent::history::estimate_history_tokens(rows) + tool_schema_tokens;
+                    dispatch_tokens(estimate).max(estimate as u64)
+                },
+                active_model_provider,
+                provider_dispatch_model,
+            ));
+            if let Some(cancel) = cancellation_token.as_ref() {
+                tokio::select! {
+                    biased;
+                    ()=cancel.cancelled()=>return Err(ToolLoopCancelled.into()),
+                    ()=preparation=>{}
+                }
+            } else {
+                preparation.await;
+            }
+            reported_population_estimated =
+                crate::agent::history::estimate_history_tokens(&provider_request_messages)
+                    + tool_schema_tokens;
+        }
 
         // Budget and dispatch share these post-hook messages, schemas and
         // prompt framing. Rebuild after each whole-turn drop without invoking
@@ -3826,6 +3858,7 @@ async fn run_tool_call_loop_impl<'a>(
             )?;
         }
 
+        let batch_start = turn_state.history.len();
         turn_state.append_tool_round(
             assistant_history_content,
             &native_tool_calls,
@@ -3834,6 +3867,9 @@ async fn run_tool_call_loop_impl<'a>(
             use_native_tools,
         );
 
+        if let Some(pressure) = &knobs.continuous {
+            pressure.completed(&turn_state.history[batch_start..]);
+        }
         if cancelled_mid_batch {
             return Err(ToolLoopCancelled.into());
         }
@@ -11803,6 +11839,7 @@ mod tool_lifecycle_abandonment_tests {
             history,
             0,
             None,
+            None,
         )
         .await
     }
@@ -11820,6 +11857,7 @@ mod tool_lifecycle_abandonment_tests {
         history: &mut Vec<ChatMessage>,
         context_token_budget: usize,
         image_cache: Option<ToolLoopImageState<'_>>,
+        continuous: Option<crate::agent::continuous::Pressure>,
     ) -> anyhow::Result<String> {
         let mut crumb_present = false;
         let mut injected_preamble = None;
@@ -11858,7 +11896,10 @@ mod tool_lifecycle_abandonment_tests {
                 },
                 context_limits_resolver: None,
                 receipt_generator: None,
-                knobs: &LoopKnobs::default(),
+                knobs: &LoopKnobs {
+                    continuous,
+                    ..Default::default()
+                },
                 security: None,
             },
             history,
@@ -11983,6 +12024,7 @@ mod tool_lifecycle_abandonment_tests {
                 cache: &mut cache,
                 provider_state: &mut provider_state,
             }),
+            None,
         )
         .await
         .expect("trimmed request recovers without the image");
@@ -12048,6 +12090,7 @@ mod tool_lifecycle_abandonment_tests {
                     cache: &mut cache,
                     provider_state: &mut provider_state,
                 }),
+                None,
             )
             .await;
             let requests = provider.requests.lock().expect("request lock");
@@ -12117,6 +12160,7 @@ mod tool_lifecycle_abandonment_tests {
                 cache: &mut cache,
                 provider_state: &mut provider_state,
             }),
+            None,
         )
         .await
         .expect("trimmed request succeeds with its image");
@@ -12220,6 +12264,7 @@ mod tool_lifecycle_abandonment_tests {
             &mut history,
             budget,
             None,
+            None,
         )
         .await;
 
@@ -12231,6 +12276,107 @@ mod tool_lifecycle_abandonment_tests {
             error.to_string(),
             crate::i18n::get_required_cli_string("turn-context-hook-mutation-unsafe-error")
         );
+    }
+
+    #[tokio::test]
+    async fn continuous_emergency_resumes_the_same_loop_without_repeating_the_tool() {
+        use crate::agent::continuous::Pressure;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        struct RecordingProvider(AtomicUsize);
+        impl zeroclaw_api::attribution::Attributable for RecordingProvider {
+            fn role(&self) -> zeroclaw_api::attribution::Role {
+                zeroclaw_api::attribution::Role::Provider(
+                    zeroclaw_api::attribution::ProviderKind::Model(
+                        zeroclaw_api::attribution::ModelProviderKind::Custom,
+                    ),
+                )
+            }
+            fn alias(&self) -> &str {
+                "continuous-script"
+            }
+        }
+        #[async_trait::async_trait]
+        impl ModelProvider for RecordingProvider {
+            fn supports_native_tools(&self) -> bool {
+                true
+            }
+            async fn chat_with_system(
+                &self,
+                _: Option<&str>,
+                input: &str,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<String> {
+                assert_eq!(self.0.fetch_add(1, Ordering::Relaxed), 1);
+                assert!(input.contains("payload"));
+                Ok("Completed echo once".into())
+            }
+            async fn chat(
+                &self,
+                request: zeroclaw_api::model_provider::ChatRequest<'_>,
+                _: &str,
+                _: Option<f64>,
+            ) -> anyhow::Result<ChatResponse> {
+                match self.0.fetch_add(1, Ordering::Relaxed) {
+                    0 => Ok(ChatResponse {
+                        text: None,
+                        tool_calls: vec![tool_call(
+                            "call-first",
+                            "echo",
+                            serde_json::json!({"payload":"x".repeat(3200)}),
+                        )],
+                        usage: None,
+                        reasoning_content: None,
+                    }),
+                    2 => {
+                        assert!(
+                            request
+                                .messages
+                                .iter()
+                                .any(|m| m.content.contains("Completed echo once"))
+                        );
+                        assert!(
+                            request
+                                .messages
+                                .iter()
+                                .any(|m| m.content.contains("run the tool"))
+                        );
+                        assert!(
+                            !request
+                                .messages
+                                .iter()
+                                .any(|m| m.role == "tool" || m.content.contains("call-first"))
+                        );
+                        Ok(text_response())
+                    }
+                    _ => panic!("unexpected extra dispatch"),
+                }
+            }
+        }
+        let provider = RecordingProvider(AtomicUsize::new(0));
+        let registry = registry_with(vec![Box::new(EchoTool {
+            name: "echo".into(),
+        })]);
+        let mut history = vec![ChatMessage::user("run the tool")];
+        let result = run_scripted_loop_with_budget(
+            &provider,
+            &registry,
+            &NoopObserver,
+            None,
+            &Default::default(),
+            "emergency",
+            false,
+            None,
+            &mut history,
+            1100,
+            None,
+            Some(Pressure::new(Default::default())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(result, "done");
+        assert_eq!(provider.0.load(Ordering::Relaxed), 3);
+        assert_eq!(history.iter().filter(|m| m.role == "tool").count(), 1);
     }
 
     #[tokio::test]

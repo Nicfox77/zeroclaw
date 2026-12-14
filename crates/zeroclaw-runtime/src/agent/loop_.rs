@@ -2001,14 +2001,15 @@ pub async fn run_with_capability_source(
         // inherits the agent alias's key or options. An effort route hands the
         // source the route-scoped config, so fallbacks stay inside that route.
         let provider_config = effort_provider_config.as_deref().unwrap_or(&config);
-        let mut model_provider: Box<dyn ModelProvider> =
-            capabilities.model_provider(&crate::composition::ProviderRequest {
+        let mut model_provider: Arc<dyn ModelProvider> = capabilities
+            .model_provider(&crate::composition::ProviderRequest {
                 config: provider_config,
                 agent_alias,
                 provider_ref: Some(&provider_name),
                 model: Some(&model_name),
                 principal: principal.as_ref(),
-            })?;
+            })?
+            .into();
 
         let mut turn_guard = crate::observability::AgentTurnGuard::start(
             observer.as_ref(),
@@ -2413,7 +2414,7 @@ pub async fn run_with_capability_source(
                 .flatten();
             let continuous = Box::pin(super::continuous::Turn::begin(
                 linked,
-                model_provider.as_ref(),
+                model_provider.clone(),
                 &model_name,
                 context_limits,
             ))
@@ -2427,6 +2428,7 @@ pub async fn run_with_capability_source(
                 .or_else(|| {
                     ExecutionTreeBudget::from_limit(agent.resolved.max_execution_tree_iterations)
                 });
+            let pressure = continuous.as_ref().map(|turn| turn.pressure.clone());
             if let Some(turn) = &continuous {
                 history.splice(1..1, turn.prior.iter().cloned());
             }
@@ -2518,6 +2520,7 @@ pub async fn run_with_capability_source(
                                         context_limits,
                                         context_limits_resolver: None,
                                         knobs: &LoopKnobs {
+                                            continuous: pressure.clone(),
                                             provider_attempt_allowlist:
                                                 active_effort_provider_refs.clone(),
                                             ..LoopKnobs::default()
@@ -2595,7 +2598,7 @@ pub async fn run_with_capability_source(
                                 .map(|allowed| effort_scoped_provider_config(&config, allowed));
                             let switch_provider_config =
                                 switch_provider_config.as_deref().unwrap_or(&config);
-                            model_provider = Box::new(capabilities.providers.switched_model_provider(
+                            model_provider = Arc::new(capabilities.providers.switched_model_provider(
                                 &crate::composition::ProviderRequest {
                                     config: switch_provider_config,
                                     agent_alias,
@@ -2627,11 +2630,13 @@ pub async fn run_with_capability_source(
                 }
             }
 
-            if let Some(turn) = continuous
+            let compaction = if let Some(turn) = continuous
                 && !response.trim().is_empty()
             {
-                turn.finish(&effective_msg, &response).await?;
-            }
+                Some(turn.schedule(&effective_msg, &response).await?)
+            } else {
+                None
+            };
             // After successful multi-step execution, attempt autonomous skill creation.
             // Skills are native work: a supplied-only registry never writes them.
             if construction == crate::composition::RegistryConstruction::NativeCompat
@@ -2758,6 +2763,11 @@ pub async fn run_with_capability_source(
                         ),
                     )
                     .await;
+            }
+            // One-shot CLI exit tears down Tokio. Print first, then let the
+            // worker finish before exiting. Long-lived callers detach it.
+            if interactive && let Some(worker) = compaction {
+                let _ = worker.await;
             }
         } else {
             println!("🦀 ZeroClaw Interactive Mode");
@@ -2926,14 +2936,15 @@ pub async fn run_with_capability_source(
                             &config,
                             selection.allowed_provider_refs.as_ref(),
                         );
-                        model_provider =
-                            capabilities.model_provider(&crate::composition::ProviderRequest {
+                        model_provider = capabilities
+                            .model_provider(&crate::composition::ProviderRequest {
                                 config: &scoped_config,
                                 agent_alias,
                                 provider_ref: Some(&selection.model_provider),
                                 model: Some(&selection.model),
                                 principal: principal.as_ref(),
-                            })?;
+                            })?
+                            .into();
                         provider_name = selection.model_provider;
                         model_name = selection.model;
                         context_limits = config.resolved_context_limits_for_route(
@@ -3061,11 +3072,12 @@ pub async fn run_with_capability_source(
                     .flatten();
                 let continuous = Box::pin(super::continuous::Turn::begin(
                     linked,
-                    model_provider.as_ref(),
+                    model_provider.clone(),
                     &model_name,
                     context_limits,
                 ))
                 .await?;
+                let pressure = continuous.as_ref().map(|turn| turn.pressure.clone());
                 if let Some(turn) = &continuous {
                     history.retain(|m| m.role == "system");
                     history.extend_from_slice(&turn.prior);
@@ -3209,6 +3221,7 @@ pub async fn run_with_capability_source(
                                             context_limits,
                                             context_limits_resolver: None,
                                             knobs: &LoopKnobs {
+                                            continuous: pressure.clone(),
                                                 provider_attempt_allowlist:
                                                     active_effort_provider_refs.clone(),
                                                 ..LoopKnobs::default()
@@ -3292,7 +3305,7 @@ pub async fn run_with_capability_source(
                                     .map(|allowed| effort_scoped_provider_config(&config, allowed));
                                 let switch_provider_config =
                                     switch_provider_config.as_deref().unwrap_or(&config);
-                                model_provider = Box::new(capabilities.providers.switched_model_provider(
+                                model_provider = Arc::new(capabilities.providers.switched_model_provider(
                                     &crate::composition::ProviderRequest {
                                         config: switch_provider_config,
                                         agent_alias,

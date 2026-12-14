@@ -23,6 +23,8 @@ pub struct ContinuousConfig {
     pub summary_share: f64,
     /// Start a card at this fraction of the raw history allowance.
     pub trigger_ratio: f64,
+    /// Fraction of the current route budget that pauses the next dispatch.
+    pub emergency_ratio: f64,
     pub max_card_tokens: usize,
     pub timeout_secs: u64,
 }
@@ -36,6 +38,7 @@ impl Default for ContinuousConfig {
             history_tokens: 16000,
             summary_share: 0.15,
             trigger_ratio: 0.8,
+            emergency_ratio: 0.95,
             max_card_tokens: 1000,
             timeout_secs: 60,
         }
@@ -67,6 +70,8 @@ impl ContinuousConfig {
                 // Reserve 48 tokens for card provenance and at least 64 for its body.
                 && self.history_tokens as f64 * self.summary_share >= 112.
                 && (0.25..=1.).contains(&self.trigger_ratio)
+                && self.trigger_ratio < self.emergency_ratio
+                && self.emergency_ratio <= 1.
                 && (64..=16384).contains(&self.max_card_tokens)
                 && (1..=300).contains(&self.timeout_secs),
             "invalid continuous conversation budget"
@@ -156,6 +161,9 @@ mod tests {
         p.principal = "*".into();
         assert!(p.validate().is_err());
         p.principal = "user:owner".into();
+        p.emergency_ratio = p.trigger_ratio;
+        assert!(p.validate().is_err());
+        p.emergency_ratio = 0.95;
         p.trigger_ratio = f64::NAN;
         assert!(p.validate().is_err());
     }

@@ -18,6 +18,8 @@ pub enum MaxIterationBehavior {
 /// Explicit knobs for per-caller loop behaviour.
 #[derive(Debug, Clone)]
 pub struct LoopKnobs {
+    /// Present only for authenticated, linked continuous turns.
+    pub continuous: Option<crate::agent::continuous::Pressure>,
     pub dedup_enabled: bool,
     pub max_iteration_behavior: MaxIterationBehavior,
     pub detect_protocol_without_tools: bool,
@@ -40,6 +42,7 @@ pub struct LoopKnobs {
 impl Default for LoopKnobs {
     fn default() -> Self {
         Self {
+            continuous: None,
             dedup_enabled: true,
             max_iteration_behavior: MaxIterationBehavior::GracefulSummary,
             detect_protocol_without_tools: true,

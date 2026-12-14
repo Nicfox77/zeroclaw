@@ -9999,7 +9999,7 @@ async fn process_channel_message_body(
     );
     let continuous = match Box::pin(zeroclaw_runtime::agent::continuous::Turn::begin(
         binding,
-        active_model_provider.as_ref(),
+        active_model_provider.clone(),
         &route.model,
         context_limits,
     ))
@@ -10689,7 +10689,10 @@ async fn process_channel_message_body(
             collector: std::sync::Arc::clone(&tool_receipts_collector),
         }
     });
-    let mut loop_knobs = LoopKnobs::default();
+    let mut loop_knobs = LoopKnobs {
+        continuous: continuous.as_ref().map(|turn| turn.pressure.clone()),
+        ..Default::default()
+    };
     if matrix_single_message_streaming {
         loop_knobs.draft_reasoning = matrix_stream_reasoning(ctx.as_ref(), &msg);
     }

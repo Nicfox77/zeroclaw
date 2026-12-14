@@ -208,6 +208,7 @@ principal = "user:example"
 history_tokens = 16000
 summary_share = 0.15
 trigger_ratio = 0.8
+emergency_ratio = 0.95
 max_card_tokens = 1000
 timeout_secs = 60
 
@@ -245,10 +246,35 @@ retrieve relevant facts independently of the deck.
 The history allowance is capped at half of the selected route's context
 budget, leaving room for the current question, system text, tools and output.
 With the example settings and enough capacity, the deck gets 2,400 estimated
-tokens and recent exchanges get 13,600. At 10,880 estimated recent tokens,
-the next linked turn asks the model to summarize an older range of exchanges.
-This can add latency before the reply. Each card covers a separate range of
-turn IDs. Earlier summaries are never fed into the next summary request.
+tokens and recent exchanges get 13,600. The example has two thresholds.
+
+- **Routine compaction** starts after the answer. At 10,880 estimated recent
+  tokens (80% of 13,600), the worker summarizes an older range of exchanges.
+  If a tool loop reaches 80% of the active request budget, it also flags the
+  conversation for work after the turn, even if usage later falls. The loop
+  keeps running. There must be an older exchange to summarize.
+- **Emergency compaction** pauses the loop before its next model request
+  at 95% of the active budget. The estimate includes tool schemas and uses
+  provider usage calibration when available. The agent summarizes completed
+  tool rounds, then resumes with the same turn and iteration limits. The
+  temporary summary is only for that turn. It never becomes a deck card.
+  A failed summary falls back to a bounded excerpt. System instructions,
+  live user input and incomplete tool calls are ineligible. If a hook has
+  changed the request structure or there is no safe range to compact,
+  ordinary context safeguards still apply.
+
+Set `emergency_ratio` above `trigger_ratio` and at most 1.0. These
+thresholds apply only to linked conversations.
+
+After saving the exchange, the worker holds the conversation lock until
+the card is ready or the summary request times out. You can read the reply
+and compose another message while it works. A linked follow-up that arrives
+early waits for the remaining work. The one-shot terminal command prints
+its answer before waiting for the worker at shutdown. If the process exits
+during summarization, the source exchanges remain available on disk.
+
+Each card covers a separate range of turn IDs. Earlier summaries are never
+fed into the next summary request.
 
 The newest cards and most recent complete exchanges fit within their separate
 allowances. When a card rotates out, its original messages remain on disk.

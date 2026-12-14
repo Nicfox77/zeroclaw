@@ -547,7 +547,7 @@ async fn forward_history_trim_notice(
 }
 
 pub struct Agent {
-    model_provider: Box<dyn ModelProvider>,
+    model_provider: Arc<dyn ModelProvider>,
     /// Shared with the shell tool and RPC session admission; this is the
     /// immutable execution environment, not a cached authorization decision.
     forwarded_environment: Option<crate::tools::ForwardedEnvironment>,
@@ -1378,16 +1378,19 @@ impl AgentBuilder {
         });
 
         Ok(Agent {
-            model_provider: self.model_provider.ok_or_else(|| {
-                ::zeroclaw_log::record!(
-                    ERROR,
-                    ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
-                        .with_outcome(::zeroclaw_log::EventOutcome::Failure)
-                        .with_attrs(::serde_json::json!({"missing_field": "model_provider"})),
-                    "AgentBuilder::build missing required field"
-                );
-                anyhow::Error::msg("model_provider is required")
-            })?,
+            model_provider: self
+                .model_provider
+                .ok_or_else(|| {
+                    ::zeroclaw_log::record!(
+                        ERROR,
+                        ::zeroclaw_log::Event::new(module_path!(), ::zeroclaw_log::Action::Fail)
+                            .with_outcome(::zeroclaw_log::EventOutcome::Failure)
+                            .with_attrs(::serde_json::json!({"missing_field": "model_provider"})),
+                        "AgentBuilder::build missing required field"
+                    );
+                    anyhow::Error::msg("model_provider is required")
+                })?
+                .into(),
             tools,
             forwarded_environment: None,
             memory: memory.clone(),
@@ -2112,7 +2115,7 @@ impl Agent {
     }
 
     pub fn set_model_provider(&mut self, model_provider: Box<dyn ModelProvider>) {
-        self.model_provider = model_provider;
+        self.model_provider = model_provider.into();
     }
 
     pub fn set_model_provider_name(&mut self, model_provider_name: String) {
@@ -4267,7 +4270,7 @@ impl Agent {
             Ok((new_prov, new_route_resolver)) => {
                 // Commit state only after the provider was built
                 // successfully.
-                self.model_provider = new_prov;
+                self.model_provider = new_prov.into();
                 self.model_route_resolver = new_route_resolver;
                 self.model_provider_name = new_model_provider;
                 self.model_name = new_model.clone();
@@ -4770,6 +4773,7 @@ impl Agent {
             detect_protocol_without_tools: false,
             draft_reasoning: zeroclaw_config::schema::StreamReasoningMode::Status,
             provider_attempt_allowlist: attempt_allowlist.clone(),
+            continuous: None,
             yield_to_steering: false,
         };
 
@@ -5132,7 +5136,7 @@ impl Agent {
         let continuous = if binding.is_some() {
             Box::pin(super::continuous::Turn::begin(
                 binding,
-                self.model_provider.as_ref(),
+                self.model_provider.clone(),
                 &self.model_name,
                 self.context_limits(),
             ))
@@ -5147,7 +5151,9 @@ impl Agent {
         };
         let result = self
             .turn_streamed_with_steering_body(
-                continuous.as_ref().map(|turn| turn.prior.as_slice()),
+                continuous
+                    .as_ref()
+                    .map(|t| (t.prior.as_slice(), t.pressure.clone())),
                 user_message,
                 event_tx,
                 cancel_token,
@@ -5171,12 +5177,13 @@ impl Agent {
     /// exit relies on the wrapper's guard.
     async fn turn_streamed_with_steering_body(
         &mut self,
-        shared_history: Option<&[ChatMessage]>,
+        continuous: Option<(&[ChatMessage], super::continuous::Pressure)>,
         user_message: &str,
         event_tx: tokio::sync::mpsc::Sender<TurnEvent>,
         cancel_token: Option<tokio_util::sync::CancellationToken>,
         mut steering_rx: Option<&mut tokio::sync::mpsc::Receiver<crate::agent::SteeringInput>>,
     ) -> std::result::Result<StreamedTurnSuccess, StreamedTurnError> {
+        let shared_history = continuous.as_ref().map(|(history, _)| *history);
         // See `Agent::turn` for the rationale. Same guard: blank input would
         // push a timestamp-only user message into history and the model would
         // narrate the trailing prompt-template sentinel instead of replying.
@@ -5412,6 +5419,7 @@ impl Agent {
             provider_attempt_allowlist: attempt_allowlist.clone(),
             // This wrapper judges and writes steering itself; the loop only
             // stops after a tool round when a message is waiting.
+            continuous: continuous.map(|(_, pressure)| pressure),
             yield_to_steering: true,
         };
 
@@ -10073,7 +10081,11 @@ mod tests {
         });
         let start = Turn::begin(
             Binding::terminal(&config, "fixture"),
-            provider.as_ref(),
+            Arc::new(TranscriptCaptureModelProvider {
+                alias: "fixture".into(),
+                responses: Mutex::new(vec![]),
+                seen_messages: seen.clone(),
+            }),
             "fixture",
             zeroclaw_config::schema::ResolvedContextLimits::legacy_fallback(4096),
         )
@@ -11333,7 +11345,7 @@ mod tests {
                 )
             };
             let (mut agent, requests, executions) = round_agent(vec![], true, true, Some(true));
-            agent.model_provider = Box::new(RoundPolicyProvider {
+            agent.model_provider = Arc::new(RoundPolicyProvider {
                 responses: Mutex::new(vec![response]),
                 requests: Arc::clone(&requests),
                 streaming: true,
