@@ -3,7 +3,7 @@ const WEB_ALIASES: &[&str] = &["web", "network"];
 const SHELL_ALIASES: &[&str] = &["shell", "terminal"];
 const SOP_ALIASES: &[&str] = &["sop", "sop-control", "sop_control"];
 
-const FILESYSTEM_TOOLS: &[&str] = &["file_read", "file_write", "file_edit"];
+const FILESYSTEM_TOOLS: &[&str] = &["file_read", "file_write", "apply_patch"];
 const WEB_TOOLS: &[&str] = &["http_request", "web_search_tool"];
 const SHELL_TOOLS: &[&str] = &["shell"];
 const SOP_TOOLS: &[&str] = &["sop_execute", "sop_advance", "sop_approve", "sop_status"];

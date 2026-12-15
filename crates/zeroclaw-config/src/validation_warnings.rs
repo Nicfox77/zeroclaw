@@ -37,6 +37,10 @@ pub const SECURITY_AUDIT_DISABLED_DROPS_CERTIFICATE_RECORD: &str =
 /// are not checked; see [`crate::opt_in_tools`].
 pub const TOOL_COMPILED_OUT: &str = "tool_compiled_out";
 
+/// Stable code for a policy or approval list that still names the retired
+/// exact-string file editor.
+pub const RETIRED_FILE_EDIT_TOOL_REFERENCE: &str = "retired_file_edit_tool_reference";
+
 /// Stable code for a half-configured email outbound pair: the channel loads and
 /// stays inbound-only even though the operator configured sending.
 pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configured";
@@ -106,6 +110,11 @@ pub const EMAIL_SMTP_PARTIALLY_CONFIGURED: &str = "email_smtp_partially_configur
 /// - `tool_compiled_out`: a `[<tool>]` section is enabled, but this build was
 ///   compiled without the tool's `tool-*` feature, so the section has no
 ///   effect and its settings are not validated.
+/// - `retired_file_edit_tool_reference`: a tool policy list still names the
+///   retired `file_edit` tool. A denial or `always_ask` entry remains
+///   fail-closed by applying to `apply_patch`; an allow or `auto_approve`
+///   entry does not grant the broader patch tool and must be migrated
+///   explicitly.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[cfg_attr(feature = "schema-export", derive(schemars::JsonSchema))]
 pub struct ValidationWarning {

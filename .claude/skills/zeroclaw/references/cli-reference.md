@@ -41,7 +41,7 @@ zeroclaw agent -a assistant --peripheral nucleo-f401re:/dev/ttyACM0  # Attach ha
 - `-t <float>` — temperature (0.0–2.0)
 - `--peripheral <name>:<port>` — attach hardware peripheral
 
-The agent has access to 30+ tools gated by security policy: shell, file_read, file_write, file_edit, glob_search, content_search, memory_store, memory_recall, memory_forget, browser, http_request, web_fetch, web_search, cron, delegate, git, and more. Max tool iterations defaults to 10.
+The agent has access to 30+ tools gated by security policy: shell, file_read, file_write, apply_patch, glob_search, content_search, memory_store, memory_recall, memory_forget, browser, http_request, web_fetch, web_search, cron, delegate, git, and more. Max tool iterations defaults to 10.
 
 ---
 

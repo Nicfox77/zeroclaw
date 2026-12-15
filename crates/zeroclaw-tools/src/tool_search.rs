@@ -45,10 +45,11 @@ impl ToolAccessPolicy {
 
     pub fn is_tool_allowed(&self, name: &str) -> bool {
         // Deny-list always wins.
-        let in_deny = self
-            .denied
-            .as_ref()
-            .is_some_and(|list| list.iter().any(|t| t == name));
+        let in_deny = self.denied.as_ref().is_some_and(|list| {
+            list.iter().any(|configured| {
+                zeroclaw_config::builtin_tools::tool_name_matches(configured, name)
+            })
+        });
         if in_deny {
             return false;
         }
@@ -59,7 +60,7 @@ impl ToolAccessPolicy {
         let risk_ok = match self.allowed.as_ref() {
             None => true,
             Some(list) if list.is_empty() => false,
-            Some(list) => list.iter().any(|t| t == name) || name.contains("__"),
+            Some(list) => list.iter().any(|configured| configured == name) || name.contains("__"),
         };
         if !risk_ok {
             return false;
@@ -67,7 +68,7 @@ impl ToolAccessPolicy {
 
         match self.caller_allowed.as_ref() {
             None => true,
-            Some(list) => list.iter().any(|t| t == name),
+            Some(list) => list.iter().any(|configured| configured == name),
         }
     }
 }
@@ -1019,6 +1020,22 @@ mod tests {
         };
         assert!(!p.is_tool_allowed("shell"));
         assert!(p.is_tool_allowed("file_read"));
+    }
+
+    #[test]
+    fn policy_retired_file_edit_name_fails_closed() {
+        let allowed = ToolAccessPolicy {
+            allowed: Some(vec!["file_edit".into()]),
+            ..ToolAccessPolicy::default()
+        };
+        assert!(!allowed.is_tool_allowed("apply_patch"));
+        assert!(!allowed.is_tool_allowed("file_write"));
+
+        let denied = ToolAccessPolicy {
+            denied: Some(vec!["file_edit".into()]),
+            ..ToolAccessPolicy::default()
+        };
+        assert!(!denied.is_tool_allowed("apply_patch"));
     }
 
     #[tokio::test]

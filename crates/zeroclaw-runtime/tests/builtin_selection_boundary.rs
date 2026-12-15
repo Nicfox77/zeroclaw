@@ -232,7 +232,7 @@ fn full_chat_fixture_names() -> BTreeSet<String> {
         "cron_update",
         "delegate",
         "escalate_to_human",
-        "file_edit",
+        "apply_patch",
         "file_read",
         "file_write",
         "git_forge",

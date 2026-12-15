@@ -391,14 +391,15 @@ impl SecurityPolicy {
         let allowed = self
             .allowed_tools
             .as_ref()
-            .is_none_or(|list| list.iter().any(|t| t == name));
+            .is_none_or(|list| list.iter().any(|configured| configured == name));
         allowed && !self.is_tool_excluded(name)
     }
 
     pub fn is_tool_excluded(&self, name: &str) -> bool {
-        self.excluded_tools
-            .as_ref()
-            .is_some_and(|list| list.iter().any(|t| t == name))
+        self.excluded_tools.as_ref().is_some_and(|list| {
+            list.iter()
+                .any(|configured| crate::builtin_tools::tool_name_matches(configured, name))
+        })
     }
 }
 
@@ -6025,6 +6026,28 @@ mod tests {
         assert!(p.is_tool_allowed("memory_recall"));
         assert!(!p.is_tool_allowed("spawn_subagent"));
         assert!(!p.is_tool_allowed("file_write"));
+    }
+
+    #[test]
+    fn retired_file_edit_policy_name_fails_closed() {
+        let allowed = SecurityPolicy {
+            allowed_tools: Some(vec!["file_edit".into()]),
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            !allowed.is_tool_allowed("apply_patch"),
+            "apply_patch is broader than file_edit and needs an explicit grant"
+        );
+        assert!(!allowed.is_tool_allowed("file_write"));
+
+        let excluded = SecurityPolicy {
+            excluded_tools: Some(vec!["file_edit".into()]),
+            ..SecurityPolicy::default()
+        };
+        assert!(
+            !excluded.is_tool_allowed("apply_patch"),
+            "a legacy exclusion must keep the replacement denied"
+        );
     }
 
     #[test]

@@ -2045,7 +2045,11 @@ async fn run_inner(
             ),
             (
                 "file_write",
-                "Write file contents. Use when: applying focused edits, scaffolding files, updating docs/code. Don't use when: side effects are unclear or file ownership is uncertain.",
+                "Write complete file contents. Use when: producing generated artifacts or binary data. Don't use when: a focused text patch is sufficient.",
+            ),
+            (
+                "apply_patch",
+                "Edit text files with validated add, update, and delete patches. Use when: changing existing text or coordinating edits across files. Don't use when: writing binary data.",
             ),
             (
                 "memory_store",
@@ -4062,7 +4066,11 @@ async fn process_message_inner(
         let mut tool_descs: Vec<(&str, &str)> = vec![
             ("shell", "Execute terminal commands."),
             ("file_read", "Read file contents."),
-            ("file_write", "Write file contents."),
+            ("file_write", "Write complete file contents or binary data."),
+            (
+                "apply_patch",
+                "Edit text files with validated add, update, and delete patches.",
+            ),
             ("memory_store", "Save to memory."),
             ("memory_recall", "Search memory."),
             ("memory_forget", "Delete a memory entry."),
@@ -8675,7 +8683,7 @@ mod tests {
                 args: serde_json::Value,
             ) -> crate::hooks::HookResult<(String, serde_json::Value)> {
                 let prepared_name = match name.as_str() {
-                    "delay_a" => "file_edit",
+                    "delay_a" => "apply_patch",
                     "delay_b" => "file_write",
                     _ => &name,
                 };
@@ -8711,7 +8719,7 @@ mod tests {
             )),
             Box::new(
                 DelayTool::new(
-                    "file_edit",
+                    "apply_patch",
                     100,
                     Arc::clone(&active),
                     Arc::clone(&max_active),
@@ -8809,7 +8817,7 @@ mod tests {
             *execution_order
                 .lock()
                 .expect("execution order lock should be valid"),
-            ["file_edit", "file_write"],
+            ["apply_patch", "file_write"],
             "both rewritten calls must execute in model order"
         );
     }
@@ -16379,6 +16387,7 @@ This is an example, not an invocation."#;
         assert!(instructions.contains("shell"));
         assert!(instructions.contains("file_read"));
         assert!(instructions.contains("file_write"));
+        assert!(instructions.contains("apply_patch"));
     }
 
     /// The tool-call guidance lives in `agent::tool_call_format` and

@@ -1324,7 +1324,6 @@ mod tests {
             [
                 "file_read",
                 "file_write",
-                "file_edit",
                 "memory_recall",
                 "memory_store",
                 "web_search_tool",

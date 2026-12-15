@@ -80,7 +80,6 @@ pub use zeroclaw_tools::email_read::EmailReadTool;
 pub use zeroclaw_tools::email_search::EmailSearchTool;
 pub use zeroclaw_tools::escalate::EscalateToHumanTool;
 pub use zeroclaw_tools::file_download::{FileDownloadSsrfPolicy, FileDownloadTool};
-pub use zeroclaw_tools::file_edit::FileEditTool;
 pub use zeroclaw_tools::file_upload::FileUploadTool;
 pub use zeroclaw_tools::file_upload_bundle::FileUploadBundleTool;
 pub use zeroclaw_tools::file_write::FileWriteTool;
@@ -501,10 +500,7 @@ pub fn default_tools_with_runtime(
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileEditTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
+            ApplyPatchTool::new_with_persistence(security.clone(), persistent_writes),
             security.clone(),
         )),
         Box::new(RateLimitedTool::new(
@@ -2442,16 +2438,6 @@ fn all_tools_with_runtime_on_thread(
         Arc::new(RateLimitedTool::new(
             PathGuardedTool::new(
                 FileWriteTool::new_with_persistence(security.clone(), persistent_writes),
-                security.clone(),
-            ),
-            security.clone(),
-        ))
-    );
-    register_tool!(
-        "file_edit",
-        Arc::new(RateLimitedTool::new(
-            PathGuardedTool::new(
-                FileEditTool::new_with_persistence(security.clone(), persistent_writes),
                 security.clone(),
             ),
             security.clone(),
@@ -7228,16 +7214,16 @@ permissions = ["http_client"]
             "file_read must warn, got: {r:?}"
         );
 
-        // file_edit: warns on a successful edit.
-        let r = by_name("file_edit")
-            .execute(
-                serde_json::json!({"path": "notes.txt", "old_string": "data", "new_string": "x"}),
-            )
+        // apply_patch: warns on a successful edit.
+        let r = by_name("apply_patch")
+            .execute(serde_json::json!({
+                "patch": "*** Begin Patch\n*** Update File: notes.txt\n@@\n-data\n+x\n*** End Patch\n"
+            }))
             .await
             .unwrap();
         assert!(
             r.success && r.output.contains("EPHEMERAL WORKSPACE"),
-            "file_edit must warn, got: {r:?}"
+            "apply_patch must warn, got: {r:?}"
         );
 
         // file_write: refuses outright (does not warn-and-write).
@@ -7616,7 +7602,7 @@ permissions = ["http_client"]
         assert!(names.contains(&"file_read"));
         assert!(names.contains(&"deliver_file"));
         assert!(names.contains(&"file_write"));
-        assert!(names.contains(&"file_edit"));
+        assert!(names.contains(&"apply_patch"));
         assert!(names.contains(&"glob_search"));
         assert!(names.contains(&"content_search"));
     }

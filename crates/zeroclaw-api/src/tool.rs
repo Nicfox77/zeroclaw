@@ -357,7 +357,7 @@ impl ToolResult {
 /// Surfacing this prevents silent data loss.
 ///
 /// `file_write` refuses outright (it exists only to persist data). The
-/// general-purpose `shell`, `file_read`, and `file_edit` tools stay usable but
+/// general-purpose `shell`, `file_read`, and `apply_patch` tools stay usable but
 /// attach this warning so the agent — and through it the user — knows the
 /// workspace is ephemeral and how to fix it.
 pub const EPHEMERAL_WORKSPACE_WARNING: &str = "\u{26a0}\u{fe0f} EPHEMERAL WORKSPACE: the active runtime uses an ephemeral workspace \

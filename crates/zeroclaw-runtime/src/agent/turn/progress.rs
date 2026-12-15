@@ -44,6 +44,15 @@ fn tool_argument_hint(tool: &str, args: &Value) -> Option<String> {
         return None;
     };
 
+    if tool == "apply_patch" {
+        let patch = map.get("patch")?.as_str()?;
+        let summary = zeroclaw_tools::apply_patch::summarize_patch(patch)
+            .unwrap_or_else(|_| "invalid patch".to_string());
+        let summary = scrub_and_collapse_display(&summary);
+        return (!summary.is_empty())
+            .then(|| truncate_with_ellipsis(&summary, MAX_PROGRESS_VALUE_CHARS));
+    }
+
     let value = match tool {
         "shell" => map.get("command"),
         "file_read" | "file_write" => map.get("path"),
@@ -149,5 +158,18 @@ mod tests {
 
         assert!(!start.contains(token));
         assert!(!completion.contains(token));
+    }
+
+    #[test]
+    fn apply_patch_progress_reports_paths_without_patch_contents() {
+        let args = json!({
+            "patch": "*** Begin Patch\n*** Update File: src/a.rs\n@@\n-secret old\n+secret new\n*** Add File: src/b.rs\n+x\n*** End Patch\n"
+        });
+        let start = render_tool_start_progress("apply_patch", &args);
+        assert!(start.contains("2 file changes"));
+        assert!(start.contains("1 add, 1 update"));
+        assert!(start.contains("update src/a.rs"));
+        assert!(!start.contains("secret old"));
+        assert!(!start.contains("secret new"));
     }
 }

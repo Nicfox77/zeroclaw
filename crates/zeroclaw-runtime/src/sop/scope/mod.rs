@@ -30,7 +30,7 @@ pub fn resolve_excluded(
         .allow
         .as_ref()
         .map(|entries| expand_entries(entries).collect::<HashSet<_>>());
-    let deny = expand_entries(&scope.deny).collect::<HashSet<_>>();
+    let deny = expand_deny_entries(&scope.deny).collect::<HashSet<_>>();
     let mandatory = mandatory_infra
         .iter()
         .map(|name| normalize(name))
@@ -72,8 +72,26 @@ fn expand_entries<'a>(entries: &'a [String]) -> impl Iterator<Item = String> + '
     })
 }
 
+fn expand_deny_entries<'a>(entries: &'a [String]) -> impl Iterator<Item = String> + 'a {
+    entries.iter().flat_map(|entry| {
+        groups::expand_group(entry)
+            .map(|expanded| {
+                expanded
+                    .iter()
+                    .map(|name| normalize_and_canonicalize(name))
+                    .collect()
+            })
+            .unwrap_or_else(|| vec![normalize_and_canonicalize(entry)])
+    })
+}
+
 fn normalize(name: &str) -> String {
     name.trim().to_ascii_lowercase()
+}
+
+fn normalize_and_canonicalize(name: &str) -> String {
+    let normalized = normalize(name);
+    zeroclaw_config::builtin_tools::canonical_tool_name(&normalized).to_owned()
 }
 
 #[cfg(test)]
@@ -119,6 +137,33 @@ mod tests {
                 "shell".to_string(),
                 "sop_advance".to_string()
             ]
+        );
+    }
+
+    #[test]
+    fn legacy_file_edit_deny_covers_apply_patch_without_granting_it_on_allow() {
+        let names = ["file_edit", "apply_patch", "file_write"]
+            .into_iter()
+            .map(String::from)
+            .collect::<Vec<_>>();
+        let denied = StepToolScope {
+            allow: None,
+            deny: vec!["file_edit".into()],
+        };
+        assert_eq!(
+            resolve_excluded(&names, &denied, None, &[]),
+            vec!["apply_patch".to_string()],
+            "a legacy deny must keep the replacement patch tool excluded"
+        );
+
+        let allowed = StepToolScope {
+            allow: Some(vec!["file_edit".into()]),
+            deny: Vec::new(),
+        };
+        assert_eq!(
+            resolve_excluded(&names, &allowed, None, &[]),
+            vec!["apply_patch".to_string(), "file_write".to_string()],
+            "a legacy allow must not grant the broader patch tool"
         );
     }
 

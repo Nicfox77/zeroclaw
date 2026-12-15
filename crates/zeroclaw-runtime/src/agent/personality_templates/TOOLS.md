@@ -18,9 +18,13 @@ Things like:
   - Don't use when: a safer dedicated tool exists, or command is destructive without approval.
 - **file_read** — Read file contents
   - Use when: inspecting project files, configs, or logs.
+  - Use `raw=true` when the exact unprefixed text is needed for `apply_patch` context.
   - Don't use when: you only need a quick string search (prefer targeted search first).
-- **file_write** — Write file contents
-  - Use when: applying focused edits, scaffolding files, or updating docs/code.
+- **apply_patch** — Edit text files with validated add/update/delete/move patches
+  - Use when: changing existing text, inserting or removing files, or coordinating multi-file edits.
+  - Don't use when: writing binary data.
+- **file_write** — Write a complete file or binary content
+  - Use when: creating a generated artifact or writing base64-encoded bytes.
   - Don't use when: unsure about side effects or when the file should remain user-owned.
 - **memory_store** — Save to memory
   - Use when: preserving durable preferences, decisions, or key context.

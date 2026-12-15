@@ -23946,6 +23946,7 @@ impl Config {
         self.collect_verifiable_intent_warnings(&mut warnings);
         self.collect_cron_claim_warnings(&mut warnings);
         self.collect_compiled_out_tool_warnings(&mut warnings);
+        self.collect_retired_file_edit_warnings(&mut warnings);
         warnings.extend(validate_memory_semantics(&self.memory));
         for (alias, wa) in &self.channels.whatsapp {
             warnings.extend(validate_whatsapp_semantics(alias, wa));
@@ -24097,6 +24098,69 @@ impl Config {
                 ),
                 format!("{section}.enabled"),
             ));
+        }
+    }
+
+    fn collect_retired_file_edit_warnings(
+        &self,
+        warnings: &mut Vec<crate::validation_warnings::ValidationWarning>,
+    ) {
+        let retired = crate::builtin_tools::RETIRED_FILE_EDIT_TOOL;
+        let names_retired =
+            |entries: &[String]| entries.iter().any(|entry| entry.trim() == retired);
+
+        if names_retired(&self.tools.optional) {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::RETIRED_FILE_EDIT_TOOL_REFERENCE,
+                format!(
+                    "tools.optional still names `{retired}`. The exact-string editor was \
+                     retired and `apply_patch` is now a core tool, so this entry is inert. \
+                     Remove it; add `apply_patch` only to policy lists when the broader \
+                     multi-file patch capability is intentionally granted."
+                ),
+                "tools.optional",
+            ));
+        }
+
+        if names_retired(&self.pipeline.allowed_tools) {
+            warnings.push(crate::validation_warnings::ValidationWarning::new(
+                crate::validation_warnings::RETIRED_FILE_EDIT_TOOL_REFERENCE,
+                format!(
+                    "pipeline.allowed_tools still names `{retired}`. This does not grant the \
+                     broader `apply_patch` tool. Replace it with `apply_patch` only if that \
+                     authority is intended."
+                ),
+                "pipeline.allowed_tools",
+            ));
+        }
+
+        for (alias, profile) in &self.risk_profiles {
+            for (field, entries, fail_closed_alias) in [
+                ("allowed_tools", &profile.allowed_tools, false),
+                ("auto_approve", &profile.auto_approve, false),
+                ("excluded_tools", &profile.excluded_tools, true),
+                ("always_ask", &profile.always_ask, true),
+            ] {
+                if !names_retired(entries) {
+                    continue;
+                }
+                let effect = if fail_closed_alias {
+                    format!(
+                        "The legacy restriction is preserved by applying it to `apply_patch`; \
+                         rename `{retired}` to `apply_patch` for clarity."
+                    )
+                } else {
+                    format!(
+                        "This entry does not grant the broader `apply_patch` tool. Replace it \
+                         with `apply_patch` only if that authority is intended."
+                    )
+                };
+                warnings.push(crate::validation_warnings::ValidationWarning::new(
+                    crate::validation_warnings::RETIRED_FILE_EDIT_TOOL_REFERENCE,
+                    format!("risk_profiles.{alias}.{field} still names `{retired}`. {effect}"),
+                    format!("risk_profiles.{alias}.{field}"),
+                ));
+            }
         }
     }
 
@@ -35244,6 +35308,54 @@ auto_approve = ["my_custom_tool", "another_tool"]
     async fn default_auto_approve_includes_tool_search() {
         let defaults = default_auto_approve();
         assert!(defaults.contains(&"tool_search".to_string()));
+    }
+
+    #[tokio::test]
+    async fn collect_warnings_flags_retired_file_edit_references() {
+        let mut config = Config::default();
+        config.tools.optional.push("file_edit".into());
+        config.pipeline.allowed_tools.push("file_edit".into());
+        config.risk_profiles.insert(
+            "legacy".into(),
+            RiskProfileConfig {
+                allowed_tools: vec!["file_edit".into()],
+                auto_approve: vec!["file_edit".into()],
+                excluded_tools: vec!["file_edit".into()],
+                always_ask: vec!["file_edit".into()],
+                ..RiskProfileConfig::default()
+            },
+        );
+
+        let warnings: Vec<_> = config
+            .collect_warnings()
+            .into_iter()
+            .filter(|warning| {
+                warning.code == crate::validation_warnings::RETIRED_FILE_EDIT_TOOL_REFERENCE
+            })
+            .collect();
+        let paths: std::collections::BTreeSet<_> = warnings
+            .iter()
+            .map(|warning| warning.path.as_str())
+            .collect();
+        assert_eq!(
+            paths,
+            std::collections::BTreeSet::from([
+                "risk_profiles.legacy.allowed_tools",
+                "risk_profiles.legacy.always_ask",
+                "risk_profiles.legacy.auto_approve",
+                "risk_profiles.legacy.excluded_tools",
+                "pipeline.allowed_tools",
+                "tools.optional",
+            ])
+        );
+        assert!(warnings.iter().any(|warning| {
+            warning.path == "risk_profiles.legacy.allowed_tools"
+                && warning.message.contains("does not grant")
+        }));
+        assert!(warnings.iter().any(|warning| {
+            warning.path == "risk_profiles.legacy.excluded_tools"
+                && warning.message.contains("restriction is preserved")
+        }));
     }
 
     /// Security guard: the full `browser` automation tool drives a real
@@ -47463,7 +47575,7 @@ allow_public_bind = true
 
 [risk_profiles.default]
 level = "supervised"
-auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
+auto_approve = ["file_read", "file_write", "memory_recall", "memory_store", "web_search_tool", "web_fetch", "calculator", "glob_search", "content_search", "image_info", "weather", "git_operations"]
 "#;
 
     #[test]
@@ -47479,7 +47591,6 @@ auto_approve = ["file_read", "file_write", "file_edit", "memory_recall", "memory
         for tool in &[
             "file_read",
             "file_write",
-            "file_edit",
             "memory_recall",
             "memory_store",
             "web_search_tool",

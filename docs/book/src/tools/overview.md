@@ -35,9 +35,33 @@ optional = ["*"] # full; the default
 
 **Minimal** is opt-in: eleven built-ins in Chat, or eight in Code/ACP, which
 retains its exclusion of persistent-memory tools. Chat's eleven are `shell`,
-`file_read`, `file_write`, `file_edit`, `glob_search`, `content_search`,
+`file_read`, `file_write`, `apply_patch`, `glob_search`, `content_search`,
 `memory_recall`, `memory_store`, `memory_forget`, `web_fetch`, and
 `git_operations`. Existing policy can narrow either catalog.
+
+The former `file_edit` tool has been retired. `apply_patch` is the canonical
+text editor and is already part of the core set; `file_write` remains for
+complete-file and base64/binary output. Existing `excluded_tools` and
+`always_ask` entries that still name `file_edit` keep their fail-closed
+meaning by mapping to `apply_patch`, but should be renamed. Existing `allowed_tools` and
+`auto_approve` entries do **not** grant the broader patch capability; replace
+those only when the operator intentionally wants to authorize or auto-approve
+`apply_patch`.
+
+The patch grammar follows Codex's add, update, delete, move, `@@` context,
+pure-addition, and `*** End of File` forms. ZeroClaw applies its normal safety
+contract around that grammar: it rejects symlink targets and existing add or
+move destinations, requires destination parents to exist, validates every
+operation before writing, and rolls back earlier changes if a later operation
+returns an error. Cancellation or process termination cannot complete that
+in-memory rollback path, so a killed process may leave a partially applied
+multi-file patch. Patches are capped at 128 file changes so retained file and
+directory handles cannot exhaust the process descriptor budget. On supported
+local filesystems, same-filesystem moves use an atomic no-replace rename,
+preserving inode identity and extended metadata. The cross-filesystem fallback
+preserves contents and mode but cannot preserve inode identity. Those stricter
+filesystem rules are deliberate differences from the standalone Codex patch
+command.
 
 ```toml
 [tools]
@@ -137,8 +161,7 @@ The following built-in capabilities are available when compiled and selected, wh
 | `shell` | Execute a shell command in the workspace directory. Subject to command allow/deny lists |
 | `file_read` | Read a file with line numbers; supports partial reads, exact unprefixed UTF-8 output with `raw = true`, and base64 encoding for binary files (path must be inside the workspace unless autonomy permits otherwise) |
 | `file_write` | Write a file (same path constraint) |
-| `file_edit` | Replace an exact string match in a file with new content |
-| `apply_patch` | Apply a validated multi-file add/update/delete patch using Codex patch syntax |
+| `apply_patch` | Apply a validated multi-file add/update/delete/move patch using Codex patch syntax, including pure additions and `*** End of File`. This is the canonical text-editing tool |
 | `glob_search` | List files matching a glob pattern within the workspace |
 | `content_search` | Search file contents by regex within the workspace (ripgrep with grep fallback) |
 | `http_request` | HTTP GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS to allowlisted domains |
@@ -190,7 +213,7 @@ Selected tools also retain these prerequisites:
 
 Enable `deferred_builtin_tools` on the agent's runtime profile through the ZeroCode Config editor to reduce the built-in tool catalog sent to the model. It defaults to `false`, which preserves eager schema loading. The setting is independent of MCP's `deferred_loading` option.
 
-When enabled, permitted `shell`, `file_read`, `file_write`, `file_edit`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result.
+When enabled, permitted `shell`, `file_read`, `file_write`, `apply_patch`, `memory_recall`, and `memory_store` schemas remain visible. Other enabled built-ins appear in a compact discovery list. The model uses `tool_search` with keywords or `select:<tool_name>` to retrieve full definitions. Selected schemas appear in subsequent native-tool requests; text providers receive the definition in the search result.
 
 Discovery never grants permission or changes tool approval. Agent policy, principal restrictions, and caller allowlists still apply, including after a session narrows its tools. Built-in executables stay in the existing scoped registry, so memory routing does not retain a separate stale tool instance. If policy does not admit `tool_search`, remaining built-in schemas stay eager. Tool-listing endpoints still list the complete admitted registry.
 
@@ -229,7 +252,7 @@ Source of truth: `crates/zeroclaw-runtime/locales/en/tools.ftl`. Translations ar
 Every tool invocation is classified by risk:
 
 - **Low** (read-only, no side effects): `file_read`, `memory_recall`, `http_request GET` to allowed domains
-- **Medium** (mutates local state): `file_write`, `shell` with known safe commands
+- **Medium** (mutates local state): `file_write`, `apply_patch`, `shell` with known safe commands
 - **High** (destructive or remote side effects): `shell` with unknown commands, `http_request POST` to unconstrained URLs
 
 The [autonomy level](../security/autonomy.md) determines what each risk tier can do without operator approval. Default (`Supervised`): low runs, medium asks, high blocks.

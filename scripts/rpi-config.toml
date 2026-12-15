@@ -85,7 +85,7 @@ non_cli_excluded_tools = [
     "shell",
     "process",
     "file_write",
-    "file_edit",
+    "apply_patch",
     "git_operations",
     "browser",
     "browser_open",

@@ -352,7 +352,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
     // sandboxing may still reject a real call, so the model must not
     // self-refuse merely because the request uses these tools.
     if has_tools && autonomy_config.map(|cfg| cfg.level) == Some(AutonomyLevel::Full) {
-        let power_tools: Vec<&str> = ["shell", "file_write", "file_edit"]
+        let power_tools: Vec<&str> = ["shell", "file_write", "apply_patch"]
             .into_iter()
             .filter(|name| tools.iter().any(|(t, _)| t == name))
             .collect();
@@ -369,7 +369,7 @@ pub fn build_system_prompt_with_mode_and_effective_tools(
                     .unwrap_or(&[]),
             ));
             prompt.push_str(
-                "When the user asks you to run a shell command, write or edit a file, or otherwise act through these tools, CALL the tool directly unless it is listed in `always_ask` — do NOT self-refuse with simulated text such as \"blocked by security policy\" or \"restricted in this environment\" merely because the request uses shell or file-write tooling.\n\
+                "When the user asks you to run a shell command, write or patch a file, or otherwise act through these tools, CALL the tool directly unless it is listed in `always_ask` — do NOT self-refuse with simulated text such as \"blocked by security policy\" or \"restricted in this environment\" merely because the request uses shell or filesystem-write tooling.\n\
                  Full autonomy auto-approves uncovered tools; it does not remove runtime safeguards: command policy, `forbidden_commands`, `forbidden_paths`, and OS sandboxing still apply, and a call can still return a real tool error. If such an error occurs, it is reported as a tool error in the conversation; only then should you explain what was blocked. Never invent a block that did not happen.\n\n",
             );
         }
@@ -1281,11 +1281,11 @@ mod tests {
             ),
             (
                 "file_write",
-                "Write a file with a long description to add bulk",
+                "Write a complete file with a long description to add bulk",
             ),
             (
-                "file_edit",
-                "Edit a file with a long description to add bulk",
+                "apply_patch",
+                "Apply a patch with a long description to add bulk",
             ),
             (
                 "http_request",
@@ -1798,8 +1798,8 @@ mod tests {
             "file_write should not be named when it isn't registered"
         );
         assert!(
-            !auth_section.contains("file_edit"),
-            "file_edit should not be named when it isn't registered"
+            !auth_section.contains("apply_patch"),
+            "apply_patch should not be named when it isn't registered"
         );
     }
 
@@ -1821,7 +1821,7 @@ mod tests {
         let prompt = build_with_autonomy(&tools, AutonomyLevel::Full);
         assert!(
             !prompt.contains("## Tool Authorization"),
-            "Tool Authorization should be skipped when no power tools (shell/file_write/file_edit) are registered"
+            "Tool Authorization should be skipped when no power tools (shell/file_write/apply_patch) are registered"
         );
     }
 

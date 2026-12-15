@@ -52,7 +52,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents with line numbers. Supports partial reading via offset and limit. Set raw=true to return exact UTF-8 file text without line-number prefixes or summaries, which is useful before an exact string edit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit and raw are ignored in that mode."
+        "Read file contents with line numbers. Default text output prefixes each line with its 1-based line number; those prefixes are display metadata and are not part of the file. Supports partial reading via offset and limit. Set raw=true to return exact UTF-8 file text without line-number prefixes or summaries, which is useful for preparing exact apply_patch context. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit and raw are ignored in that mode."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

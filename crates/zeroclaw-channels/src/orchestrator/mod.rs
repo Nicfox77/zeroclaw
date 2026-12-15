@@ -8555,7 +8555,7 @@ const MATRIX_REQUIRED_SAFE_TOOL_ARGUMENTS: &[(&[&str], &[&str])] = &[
     (&["shell"], &["command"]),
     (&["file_read"], &["path", "offset", "limit", "encoding"]),
     (&["file_write"], &["path", "encoding"]),
-    (&["file_edit"], &["path"]),
+    (&["apply_patch"], &[]),
     (&["glob_search"], &["pattern"]),
     (
         &["content_search"],

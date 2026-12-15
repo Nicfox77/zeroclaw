@@ -98,10 +98,10 @@ executor cannot resolve.
 Parallel eligibility is evaluated after preparation because `before_tool_call`
 hooks can rewrite names and arguments. The policy therefore sees the calls the
 runtime will actually dispatch, not only the model's original request. A
-prepared batch containing `file_edit` plus another `file_edit` or `file_write`
-runs sequentially in model order to prevent stale read-modify-write results
-from overwriting a sibling mutation. One edit alongside non-mutating tools and
-two atomic full-file writes remain parallel-eligible.
+prepared batch containing `apply_patch` plus anything other than a small
+read-only allowlist runs sequentially in model order so a sibling mutation
+cannot invalidate the patch preflight. One patch alongside non-mutating tools
+and two atomic full-file writes remain parallel-eligible.
 
 ## Approval and preparation
 
@@ -146,7 +146,8 @@ Parallel execution is allowed only when:
 - the batch has more than one executable call;
 - no call in the batch requires approval;
 - the batch does not contain `tool_search`; and
-- the batch does not combine `file_edit` with another `file_edit` or `file_write`.
+- the batch does not combine `apply_patch` with an unknown or potentially
+  mutating tool.
 
 Otherwise calls run sequentially. Sequential dispatch checks cancellation
 before each call and stops dispatching the tail when cancelled. Parallel

@@ -49,7 +49,7 @@ pub fn analyze_turn_context(
 fn tools_for_keyword(keyword: &str) -> &'static [&'static str] {
     match keyword.to_lowercase().as_str() {
         "file" | "read" | "write" | "edit" | "path" | "directory" => {
-            &["file_read", "file_write", "file_edit", "glob_search"]
+            &["file_read", "file_write", "apply_patch", "glob_search"]
         }
         "shell" | "command" | "run" | "execute" | "install" | "build" => &["shell"],
         "memory" | "remember" | "recall" | "store" | "forget" => &["memory_store", "memory_recall"],

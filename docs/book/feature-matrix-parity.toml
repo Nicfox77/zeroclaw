@@ -520,7 +520,7 @@ hermes = "supported"
 openclaw = "supported"
 hermes = "supported"
 
-[tools.file_edit]
+[tools.apply_patch]
 openclaw = "supported"
 hermes = "supported"
 

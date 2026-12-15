@@ -5,6 +5,8 @@
 #
 # Literal { and } in values must be escaped as {"{"}  and  {"}"} respectively.
 
+tool-apply-patch = Apply a validated multi-file add/update/delete/move patch using Codex patch syntax, including pure additions and "*** End of File".
+
 tool-backup = Create, list, verify, and restore shared data directory backups
 
 tool-browser = Web/browser automation with pluggable backends (agent-browser, rust-native, computer_use). Supports DOM actions plus optional OS-level actions (mouse_move, mouse_click, mouse_drag, key_type, key_press, screen_capture) through a computer-use sidecar. Use 'snapshot' to map interactive elements to refs (@e1, @e2). Enforces browser.allowed_domains for open actions.
@@ -59,8 +61,6 @@ tool-cron-update = Patch an existing cron job (schedule, command, prompt, enable
 tool-data-management = Shared data directory retention preview and storage statistics
 
 tool-delegate = Delegate a subtask to a specialized agent. Use when: a task benefits from a different model (e.g. fast summarization, deep reasoning, code generation). The sub-agent runs a single prompt by default; with agentic=true it can iterate with a filtered tool-call loop.
-
-tool-file-edit = Edit a file by replacing an exact string match with new content
 
 tool-file-download = Download a file from the configured remote endpoint and write it to the agent's workspace. Supply the identifier of the document to fetch and a workspace-relative destination path; the endpoint URL is fixed by host config and is never model-controlled. Bytes are streamed straight to disk and are not loaded into model context. Returns the HTTP status, the number of bytes written, and the destination path.
 tool-file-download-param-document-id = Identifier of the document to fetch from the configured endpoint.

@@ -657,7 +657,7 @@ The onboarding wizard should ask the user which channels and integrations they w
 
 ##### D5: Reduce `all_tools_with_runtime` to core tools only
 
-The kernel includes exactly the tools a user needs for a useful agent with no plugins installed: `shell`, `file_read`, `file_write`, `file_edit`, `git_operations`, `glob_search`, `content_search`, `memory_recall`, `memory_store`, `memory_forget`, and `web_fetch`. Everything else is registered by installed plugins.
+The kernel includes exactly the tools a user needs for a useful agent with no plugins installed: `shell`, `file_read`, `file_write`, `apply_patch`, `git_operations`, `glob_search`, `content_search`, `memory_recall`, `memory_store`, `memory_forget`, and `web_fetch`. Everything else is registered by installed plugins.
 
 #### Success Metrics for v0.8.0
 

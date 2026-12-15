@@ -177,11 +177,11 @@ impl ::zeroclaw_api::attribution::Attributable for AcpChannel {
 }
 
 /// Map a tool name to the ACP `kind` field for approval prompts.
-/// `file_edit` / `file_write` are `"edit"` so clients render a diff view;
-/// everything else falls back to `"execute"`.
+/// `apply_patch` / `file_write` are `"edit"` so clients surface the proposed
+/// content; everything else falls back to `"execute"`.
 fn map_approval_kind(tool_name: &str) -> &'static str {
     match tool_name {
-        "file_edit" | "file_write" => "edit",
+        "apply_patch" | "file_write" => "edit",
         _ => "execute",
     }
 }
@@ -192,17 +192,12 @@ fn build_approval_raw_input(
 ) -> serde_json::Value {
     if let Some(args) = raw_arguments {
         match tool_name {
-            "file_edit" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let old_text = args
-                    .get("old_string")
+            "apply_patch" => {
+                let patch = args
+                    .get("patch")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("new_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                return json!({ "path": path, "oldText": old_text, "newText": new_text });
+                return json!({ "patch": patch });
             }
             "file_write" => {
                 let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
@@ -225,21 +220,17 @@ fn build_approval_content(
 ) -> serde_json::Value {
     if let Some(args) = raw_arguments {
         match tool_name {
-            "file_edit" => {
-                let path = args.get("path").cloned().unwrap_or(serde_json::Value::Null);
-                let old_text = args
-                    .get("old_string")
-                    .cloned()
-                    .unwrap_or(serde_json::Value::Null);
-                let new_text = args
-                    .get("new_string")
+            "apply_patch" => {
+                let patch = args
+                    .get("patch")
                     .cloned()
                     .unwrap_or(serde_json::Value::Null);
                 return json!([{
-                    "type": "diff",
-                    "path": path,
-                    "oldText": old_text,
-                    "newText": new_text,
+                    "type": "content",
+                    "content": {
+                        "type": "text",
+                        "text": patch,
+                    }
                 }]);
             }
             "file_write" => {
@@ -425,7 +416,7 @@ impl Channel for AcpChannel {
         _recipient: &str,
         request: &ChannelApprovalRequest,
     ) -> anyhow::Result<Option<zeroclaw_api::channel::AttributedApprovalResponse>> {
-        let is_edit_tool = matches!(request.tool_name.as_str(), "file_edit" | "file_write");
+        let supports_replacement = request.tool_name == "file_write";
         let mut options = vec![
             json!({
                 "optionId": "allow-once",
@@ -438,7 +429,7 @@ impl Channel for AcpChannel {
                 "kind": "allow_always",
             }),
         ];
-        if is_edit_tool {
+        if supports_replacement {
             options.push(json!({
                 "optionId": "reject-with-edit",
                 "name": i18n::get_required_cli_string("channel-approval-opt-reject-with-edit"),
@@ -464,9 +455,8 @@ impl Channel for AcpChannel {
             &request.arguments_summary,
         );
 
-        // For edit tools, also surface the new_string (or content) directly so that
-        // "reject-with-edit" can present exactly the proposed replacement for editing,
-        // without the surrounding path/old_string fields and with newlines preserved.
+        // A full-file write can safely offer "reject-with-edit". A patch cannot
+        // be represented as one replacement string, so it is review-only here.
         let mut tool_call = json!({
             "toolCallId": tool_call_id,
             "title": title,
@@ -475,9 +465,9 @@ impl Channel for AcpChannel {
             "rawInput": raw_input,
             "content": content,
         });
-        if is_edit_tool
+        if supports_replacement
             && let Some(args) = &request.raw_arguments
-            && let Some(new_text) = args.get("new_string").or_else(|| args.get("content"))
+            && let Some(new_text) = args.get("content")
             && let Some(s) = new_text.as_str()
         {
             tool_call["proposedEdit"] = json!(s);
@@ -1100,7 +1090,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_edit_approval_emits_diff_content_item() {
+    async fn apply_patch_approval_emits_patch_content_item() {
         let (rpc, mut rx) = make_rpc();
         let rpc_for_resp = Arc::clone(&rpc);
         let ch = AcpChannel::new(
@@ -1111,12 +1101,10 @@ mod tests {
             ElicitationCapabilities::default(),
         );
         let request = ChannelApprovalRequest {
-            tool_name: "file_edit".to_string(),
-            arguments_summary: "old_string: let x = 1;, new_string: let x = 2;".to_string(),
+            tool_name: "apply_patch".to_string(),
+            arguments_summary: "patch: *** Begin Patch ...".to_string(),
             raw_arguments: Some(serde_json::json!({
-                "path": "src/foo.rs",
-                "old_string": "let x = 1;",
-                "new_string": "let x = 2;"
+                "patch": "*** Begin Patch\n*** Update File: src/foo.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch\n"
             })),
             position: None,
         };
@@ -1128,15 +1116,16 @@ mod tests {
         // kind must be "edit" for diff rendering
         assert_eq!(req["params"]["toolCall"]["kind"], "edit");
 
-        // content must carry a Diff item, not a plain text fallback
+        // content must carry the complete patch, not a truncated summary
         let content = &req["params"]["toolCall"]["content"];
         assert_eq!(
-            content[0]["type"], "diff",
-            "file_edit approval must emit a diff content item"
+            content[0]["type"], "content",
+            "apply_patch approval must emit patch content"
         );
-        assert_eq!(content[0]["path"], "src/foo.rs");
-        assert_eq!(content[0]["oldText"], "let x = 1;");
-        assert_eq!(content[0]["newText"], "let x = 2;");
+        assert_eq!(
+            content[0]["content"]["text"],
+            "*** Begin Patch\n*** Update File: src/foo.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch\n"
+        );
 
         let id = req["id"].as_str().unwrap().to_string();
         rpc_for_resp.dispatch_response(
@@ -1151,19 +1140,18 @@ mod tests {
     }
 
     #[test]
-    fn build_approval_content_returns_diff_for_file_edit() {
+    fn build_approval_content_returns_patch_for_apply_patch() {
         let args = serde_json::json!({
-            "path": "README.md",
-            "old_string": "# Old Title",
-            "new_string": "# New Title"
+            "patch": "*** Begin Patch\n*** Update File: README.md\n@@\n-# Old Title\n+# New Title\n*** End Patch\n"
         });
-        let content = build_approval_content("file_edit", &Some(args), "fallback");
+        let content = build_approval_content("apply_patch", &Some(args), "fallback");
         let arr = content.as_array().expect("content must be an array");
         assert_eq!(arr.len(), 1);
-        assert_eq!(arr[0]["type"], "diff");
-        assert_eq!(arr[0]["path"], "README.md");
-        assert_eq!(arr[0]["oldText"], "# Old Title");
-        assert_eq!(arr[0]["newText"], "# New Title");
+        assert_eq!(arr[0]["type"], "content");
+        assert_eq!(
+            arr[0]["content"]["text"],
+            "*** Begin Patch\n*** Update File: README.md\n@@\n-# Old Title\n+# New Title\n*** End Patch\n"
+        );
     }
 
     #[test]
@@ -1187,12 +1175,11 @@ mod tests {
             ElicitationCapabilities::default(),
         );
         let request = ChannelApprovalRequest {
-            tool_name: "file_edit".to_string(),
+            tool_name: "file_write".to_string(),
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: Some(serde_json::json!({
                 "path": "foo.rs",
-                "old_string": "let x = 1;",
-                "new_string": "let x = 2;"
+                "content": "let x = 2;"
             })),
             position: None,
         };
@@ -1225,7 +1212,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_edit_approval_includes_reject_with_edit_option() {
+    async fn apply_patch_approval_is_review_only() {
         let (rpc, mut rx) = make_rpc();
         let rpc_for_resp = Arc::clone(&rpc);
         let ch = AcpChannel::new(
@@ -1236,12 +1223,10 @@ mod tests {
             ElicitationCapabilities::default(),
         );
         let request = ChannelApprovalRequest {
-            tool_name: "file_edit".to_string(),
+            tool_name: "apply_patch".to_string(),
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: Some(serde_json::json!({
-                "path": "foo.rs",
-                "old_string": "a",
-                "new_string": "b"
+                "patch": "*** Begin Patch\n*** Update File: foo.rs\n@@\n-a\n+b\n*** End Patch\n"
             })),
             position: None,
         };
@@ -1254,8 +1239,8 @@ mod tests {
         let options = req["params"]["options"].as_array().unwrap();
         let has_reject_edit = options.iter().any(|o| o["optionId"] == "reject-with-edit");
         assert!(
-            has_reject_edit,
-            "file_edit approval must offer reject-with-edit"
+            !has_reject_edit,
+            "a multi-file patch cannot be represented by one replacement"
         );
 
         let id = req["id"].as_str().unwrap().to_string();
@@ -1279,7 +1264,7 @@ mod tests {
             ElicitationCapabilities::default(),
         );
         let request = ChannelApprovalRequest {
-            tool_name: "file_edit".to_string(),
+            tool_name: "file_write".to_string(),
             arguments_summary: "edit foo.rs".to_string(),
             raw_arguments: None,
             position: None,

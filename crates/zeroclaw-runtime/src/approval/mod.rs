@@ -103,7 +103,16 @@ pub struct ApprovalManager {
     audit_log: Mutex<Vec<ApprovalLogEntry>>,
 }
 
-fn normalized_always_ask(entries: &[String]) -> HashSet<String> {
+fn normalized_tool_set(entries: &[String]) -> HashSet<String> {
+    entries
+        .iter()
+        .map(|entry| entry.trim())
+        .filter(|entry| !entry.is_empty())
+        .map(|entry| zeroclaw_config::builtin_tools::canonical_tool_name(entry).to_owned())
+        .collect()
+}
+
+fn normalized_exact_tool_set(entries: &[String]) -> HashSet<String> {
     entries
         .iter()
         .map(|entry| entry.trim())
@@ -116,8 +125,8 @@ impl ApprovalManager {
     /// Create an interactive (CLI) approval manager from a risk profile.
     pub fn from_risk_profile(risk_profile: &RiskProfileConfig) -> Self {
         Self {
-            auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
-            always_ask: normalized_always_ask(&risk_profile.always_ask),
+            auto_approve: normalized_exact_tool_set(&risk_profile.auto_approve),
+            always_ask: normalized_tool_set(&risk_profile.always_ask),
             autonomy_level: risk_profile.level,
             non_interactive: false,
             non_interactive_shell_requires_approval: false,
@@ -129,8 +138,8 @@ impl ApprovalManager {
 
     pub fn for_non_interactive(risk_profile: &RiskProfileConfig) -> Self {
         Self {
-            auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
-            always_ask: normalized_always_ask(&risk_profile.always_ask),
+            auto_approve: normalized_exact_tool_set(&risk_profile.auto_approve),
+            always_ask: normalized_tool_set(&risk_profile.always_ask),
             autonomy_level: risk_profile.level,
             non_interactive: true,
             non_interactive_shell_requires_approval: false,
@@ -153,8 +162,8 @@ impl ApprovalManager {
 
     pub fn for_non_interactive_backchannel(risk_profile: &RiskProfileConfig) -> Self {
         Self {
-            auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
-            always_ask: normalized_always_ask(&risk_profile.always_ask),
+            auto_approve: normalized_exact_tool_set(&risk_profile.auto_approve),
+            always_ask: normalized_tool_set(&risk_profile.always_ask),
             autonomy_level: risk_profile.level,
             non_interactive: true,
             non_interactive_shell_requires_approval: true,
@@ -176,8 +185,8 @@ impl ApprovalManager {
     /// fresh — "Always" grants to one agent never transfer to another.
     pub fn derive_for_risk_profile(&self, risk_profile: &RiskProfileConfig) -> Self {
         Self {
-            auto_approve: risk_profile.auto_approve.iter().cloned().collect(),
-            always_ask: normalized_always_ask(&risk_profile.always_ask),
+            auto_approve: normalized_exact_tool_set(&risk_profile.auto_approve),
+            always_ask: normalized_tool_set(&risk_profile.always_ask),
             autonomy_level: risk_profile.level,
             non_interactive: self.non_interactive,
             non_interactive_shell_requires_approval: self.non_interactive_shell_requires_approval,
@@ -418,7 +427,7 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
         serde_json::Value::Object(map) => {
             let mut parts: Vec<String> = Vec::with_capacity(map.len());
 
-            // Prioritize "path" (used by file_write/file_edit etc.) so approval
+            // Prioritize "path" (used by file_write etc.) so approval
             // popups and audit logs always surface the target file first.
             if let Some(v) = map.get("path") {
                 let val = if looks_like_secret_key("path") {
@@ -441,6 +450,14 @@ pub fn summarize_args(args: &serde_json::Value) -> String {
                 }
                 let val = if looks_like_secret_key(k) {
                     "[redacted]".to_string()
+                } else if k == "patch"
+                    && let Some(patch) = v.as_str()
+                {
+                    truncate_for_summary(
+                        &zeroclaw_tools::apply_patch::summarize_patch(patch)
+                            .unwrap_or_else(|_| "invalid patch".to_string()),
+                        240,
+                    )
                 } else {
                     match v {
                         serde_json::Value::String(s) => truncate_for_summary(s, 80),
@@ -860,13 +877,26 @@ mod tests {
     pub fn summarize_args_puts_path_first_for_file_tools() {
         let args = serde_json::json!({
             "path": "src/main.rs",
-            "old_string": "foo",
-            "new_string": "bar"
+            "content": "bar",
+            "encoding": "utf8"
         });
         let summary = summarize_args(&args);
         assert!(summary.starts_with("path: src/main.rs"));
-        assert!(summary.contains("old_string: foo"));
-        assert!(summary.contains("new_string: bar"));
+        assert!(summary.contains("content: bar"));
+        assert!(summary.contains("encoding: utf8"));
+    }
+
+    #[test]
+    pub fn summarize_args_describes_patch_without_echoing_patch_content() {
+        let args = serde_json::json!({
+            "patch": "*** Begin Patch\n*** Update File: src/old.rs\n@@\n-secret old line\n+secret new line\n*** Add File: src/new.rs\n+new\n*** End Patch\n"
+        });
+        let summary = summarize_args(&args);
+        assert!(summary.contains("2 file changes"));
+        assert!(summary.contains("update src/old.rs"));
+        assert!(summary.contains("add src/new.rs"));
+        assert!(!summary.contains("secret old line"));
+        assert!(!summary.contains("secret new line"));
     }
 
     #[test]
@@ -1003,6 +1033,26 @@ mod tests {
                 "uncovered Full tool must still auto-approve"
             );
         }
+    }
+
+    #[test]
+    fn retired_file_edit_approval_names_follow_apply_patch() {
+        let profile = full_always_ask_config(&["file_edit"], &["file_edit"]);
+        let mgr = ApprovalManager::for_non_interactive(&profile);
+        assert!(
+            mgr.needs_approval("apply_patch"),
+            "legacy always-ask must keep apply_patch gated"
+        );
+        let auto_profile = RiskProfileConfig {
+            level: AutonomyLevel::Supervised,
+            auto_approve: vec!["file_edit".into()],
+            ..RiskProfileConfig::default()
+        };
+        let auto = ApprovalManager::for_non_interactive(&auto_profile);
+        assert!(
+            auto.needs_approval("apply_patch"),
+            "legacy auto-approve must not extend to the broader patch tool"
+        );
     }
 
     #[test]

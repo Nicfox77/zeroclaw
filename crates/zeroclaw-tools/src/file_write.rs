@@ -45,7 +45,7 @@ impl Tool for FileWriteTool {
     }
 
     fn description(&self) -> &str {
-        "Write contents to a file in the workspace. Text by default; set encoding=\"base64\" to write binary files (e.g. .xlsx/.docx) by decoding base64 content into raw bytes."
+        "Write complete contents to a file in the workspace. Use apply_patch for focused text edits. Text by default; set encoding=\"base64\" to write binary files (e.g. .xlsx/.docx) by decoding base64 content into raw bytes."
     }
 
     fn parameters_schema(&self) -> serde_json::Value {

@@ -54,8 +54,16 @@ again.
 | Tool(s) | Why they stay |
 |---|---|
 | `shell` | Executes local commands under ZeroClaw's shell policy, sandbox, runtime adapter, path guard, and receipts. |
-| `file_read`, `file_write`, `file_edit` | Own the workspace file contract, persistence behavior, path guard, and audit surface. The optional `apply_patch` tool extends the same contract with validated multi-file patch application. |
+| `file_read`, `file_write`, `apply_patch` | Own the workspace file contract, persistence behavior, path guard, patch validation, rollback, and audit surface. `apply_patch` is the canonical text-editing interface. |
 | `glob_search`, `content_search` | Provide local discovery without requiring shell-specific command syntax. |
+
+The replacement evidence for retiring `file_edit` is the full editing contract,
+not just a different patch format. `file_read(raw = true)` supplies unprefixed
+text for exact context; `apply_patch` covers the former exact-string operation
+and adds add/delete/move, multi-file preflight, transactional rollback,
+metadata-preserving same-filesystem moves, approval summaries without patch
+contents, and history replay for old `file_edit` calls. `file_write` remains the
+complete-file and binary-output path.
 
 These full-registry tools should also stay built in because they are runtime,
 memory, coordination, or operator-control primitives rather than optional
@@ -186,7 +194,7 @@ installed.
 | `shell` | The general way to act on the host, under the shell policy and the runtime adapter. The runtime builds it on the per-agent sandbox that it shares with `git_operations` and the coding CLIs. |
 | `file_read` | Reading the workspace is the minimum for any task. It runs behind the path guard. |
 | `file_write` | Writes results into the workspace behind the path guard and the runtime's persistence rules. |
-| `file_edit` | Makes exact edits without rewriting whole files, behind the same guard as writes. |
+| `apply_patch` | Makes validated single-file or multi-file text edits with all changes preflighted before writing and rollback across the patch. |
 | `glob_search` | Finds workspace files without depending on shell syntax. |
 | `content_search` | Searches workspace contents without depending on shell syntax. |
 | `git_operations` | Repository work through the runtime's Git command boundary, which wraps the same shared sandbox. |
@@ -233,7 +241,7 @@ application-owned tool source and for an optional-tools feature (proposed as
 
 | Family | Tools | Registered on a default config |
 |---|---|---|
-| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info`, `apply_patch` | Always |
+| Utilities | `calculator`, `weather`, `pushover`, `screenshot`, `image_info` | Always |
 | Browser | `browser_open`, `browser`, `browser_delegate`, `text_browser` | `browser_open` yes, because the browser section is enabled by default; the others no |
 | Network | `http_request`, `web_search_tool` | Yes, both default to enabled |
 | SaaS integrations | `notion`, `jira`, `linkedin`, `composio`, `google_workspace`, `microsoft365` | No |
@@ -247,10 +255,10 @@ application-owned tool source and for an optional-tools feature (proposed as
 Registration on a default config follows the config defaults:
 `[browser].enabled`, `[http_request].enabled`, `[web_search].enabled`, and
 `[backup].enabled` default to true, while `[browser].automation_enabled` and
-every other gate in this table is off or unset. Ten tier 3 tools therefore
+every other gate in this table is off or unset. Nine tier 3 tools therefore
 register on a default config: `calculator`, `weather`, `pushover`,
-`screenshot`, `image_info`, `apply_patch`, `browser_open`, `http_request`,
-`web_search_tool`, and `backup`. Existing configs receive these ten tools
+`screenshot`, `image_info`, `browser_open`, `http_request`,
+`web_search_tool`, and `backup`. Existing configs receive these nine tools
 without opting in, so any later gating must first migrate them.
 
 ### Deviation from the FND-001 baseline

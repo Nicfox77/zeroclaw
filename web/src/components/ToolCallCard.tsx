@@ -22,6 +22,7 @@ const TOOL_ICON_MAP: Record<string, LucideIcon> = {
   shell: Terminal,
   file_read: FileText,
   file_write: FilePlus,
+  apply_patch: FileEdit,
   file_edit: FileEdit,
   content_search: Search,
   glob_search: FolderSearch,

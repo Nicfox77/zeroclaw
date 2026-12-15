@@ -4723,7 +4723,7 @@ impl Chat {
             Some(ChatTabAction::ApprovalApproveEdit) if state.pending_approval().is_some() => {
                 let is_edit_tool = state
                     .pending_approval()
-                    .map(|pa| matches!(pa.tool_name.as_str(), "file_edit" | "file_write"))
+                    .map(|pa| supports_replacement_edit(&pa.tool_name))
                     .unwrap_or(false);
                 if is_edit_tool && let Some(pa) = state.take_pending_approval() {
                     let initial = pa.arguments_summary.clone();
@@ -7024,6 +7024,10 @@ const FILE_TOOL_PREVIEW_LINES: usize = 6;
 const TOOL_EXPANDED_MAX_BYTES: usize = 8 * 1024;
 const TOOL_EXPANDED_MAX_LINES: usize = 100;
 
+fn supports_replacement_edit(name: &str) -> bool {
+    name == "file_write"
+}
+
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 enum ToolDisclosure {
     Collapsed,
@@ -7038,21 +7042,26 @@ impl ToolDisclosure {
 }
 
 fn valid_specialized_file_input(name: &str, input: &serde_json::Value) -> bool {
-    if input.get("path").and_then(|value| value.as_str()).is_none() {
-        return false;
-    }
     match name {
+        "apply_patch" => input
+            .get("patch")
+            .and_then(|value| value.as_str())
+            .is_some_and(|patch| !patch.trim().is_empty()),
         "file_edit" => {
-            input
-                .get("old_string")
-                .and_then(|value| value.as_str())
-                .is_some()
+            input.get("path").and_then(|value| value.as_str()).is_some()
+                && input
+                    .get("old_string")
+                    .and_then(|value| value.as_str())
+                    .is_some()
                 && input
                     .get("new_string")
                     .and_then(|value| value.as_str())
                     .is_some()
         }
         "file_write" => {
+            if input.get("path").and_then(|value| value.as_str()).is_none() {
+                return false;
+            }
             let has_content = input
                 .get("content")
                 .and_then(|value| value.as_str())
@@ -7071,7 +7080,7 @@ fn valid_specialized_file_input(name: &str, input: &serde_json::Value) -> bool {
 }
 
 fn default_tool_disclosure(name: &str, input_json: &str) -> ToolDisclosure {
-    let specialized = matches!(name, "file_edit" | "file_write")
+    let specialized = matches!(name, "apply_patch" | "file_edit" | "file_write")
         && serde_json::from_str::<serde_json::Value>(input_json)
             .is_ok_and(|input| valid_specialized_file_input(name, &input));
     if specialized {
@@ -7278,47 +7287,50 @@ fn render_tool_entry(
                 }
             }
         }
+        "apply_patch" => {
+            if disclosure.is_open() {
+                let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
+                let patch = parsed
+                    .as_ref()
+                    .filter(|input| valid_specialized_file_input(name, input))
+                    .and_then(|input| input.get("patch"))
+                    .and_then(|value| value.as_str());
+                if let Some(patch) = patch {
+                    let (max_bytes, max_lines) = if matches!(disclosure, ToolDisclosure::Full) {
+                        (TOOL_EXPANDED_MAX_BYTES, TOOL_EXPANDED_MAX_LINES)
+                    } else {
+                        (TOOL_EXPANDED_MAX_BYTES, FILE_TOOL_PREVIEW_LINES)
+                    };
+                    let (patch, patch_limited) =
+                        terminal_safe_tool_text_limited(patch, max_bytes, max_lines);
+                    display_limited |= patch_limited;
+                    push_text(lines, "patch", &patch);
+                } else {
+                    display_limited |= render_generic_input(lines);
+                }
+            }
+        }
         "file_edit" => {
             if disclosure.is_open() {
                 let parsed = serde_json::from_str::<serde_json::Value>(input_json).ok();
-                let valid = parsed
+                let old = parsed
                     .as_ref()
-                    .filter(|input| valid_specialized_file_input(name, input))
-                    .and_then(|input| {
-                        Some((
-                            input.get("old_string")?.as_str()?,
-                            input.get("new_string")?.as_str()?,
-                        ))
-                    });
-                if let (Some(input), Some((old, new))) = (parsed.as_ref(), valid) {
-                    let (metadata, metadata_limited) = terminal_safe_tool_text_limited(
+                    .and_then(|input| input.get("old_string"))
+                    .and_then(|value| value.as_str());
+                let new = parsed
+                    .as_ref()
+                    .and_then(|input| input.get("new_string"))
+                    .and_then(|value| value.as_str());
+                if let (Some(input), Some(old), Some(new)) = (parsed.as_ref(), old, new) {
+                    let (metadata, limited) = terminal_safe_tool_text_limited(
                         &semantic_tool_metadata(input, &["old_string", "new_string"]),
                         TOOL_EXPANDED_MAX_BYTES,
                         TOOL_EXPANDED_MAX_LINES,
                     );
-                    display_limited |= metadata_limited;
+                    display_limited |= limited;
                     push_text(lines, "input", &metadata);
-                    let (old, old_limited) = terminal_safe_tool_text_limited(
-                        old,
-                        TOOL_EXPANDED_MAX_BYTES,
-                        TOOL_EXPANDED_MAX_LINES,
-                    );
-                    let (new, new_limited) = terminal_safe_tool_text_limited(
-                        new,
-                        TOOL_EXPANDED_MAX_BYTES,
-                        TOOL_EXPANDED_MAX_LINES,
-                    );
-                    display_limited |= old_limited || new_limited;
-                    let rendered = diff::diff_lines_limited(
-                        &old,
-                        &new,
-                        file_ext(input),
-                        None,
-                        matches!(disclosure, ToolDisclosure::Preview)
-                            .then_some(FILE_TOOL_PREVIEW_LINES),
-                    );
-                    footer = (rendered.total > FILE_TOOL_PREVIEW_LINES).then_some(rendered.omitted);
-                    lines.extend(rendered.lines);
+                    display_limited |= render_field(lines, "old", old, 120);
+                    display_limited |= render_field(lines, "new", new, 120);
                 } else {
                     display_limited |= render_generic_input(lines);
                 }
@@ -8651,7 +8663,7 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
 
     f.render_widget(Clear, overlay_area);
 
-    let is_edit_tool = matches!(pa.tool_name.as_str(), "file_edit" | "file_write");
+    let is_edit_tool = supports_replacement_edit(&pa.tool_name);
     let allow = crate::i18n::t("zc-chat-approval-action-allow");
     let always = crate::i18n::t("zc-chat-approval-action-always");
     let reject = crate::i18n::t("zc-chat-approval-action-reject");
@@ -8662,8 +8674,8 @@ fn render_approval_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
         format!("Enter={allow}  a={always}  Ctrl+D={reject}")
     };
 
-    // For file_edit/file_write, strip the bulk content fields — the diff
-    // preview in the conversation already shows old/new content.
+    // For apply_patch/file_write, strip the bulk patch/content fields; the
+    // conversation already shows the proposed content.
     let summary = if is_edit_tool {
         strip_content_fields(&pa.arguments_summary)
     } else {
@@ -8800,7 +8812,7 @@ fn render_elicitation_overlay(f: &mut Frame, state: &ChatState, area: Rect) {
 /// compact when a diff preview is already shown in the conversation.
 fn strip_content_fields(summary: &str) -> String {
     let mut s = summary;
-    for key in &["old_string", "new_string", "content"] {
+    for key in &["patch", "content"] {
         // Key appears mid-string as ", key: …"
         if let Some(i) = s.find(&format!(", {key}:")) {
             s = &s[..i];
@@ -27548,27 +27560,60 @@ mod tests {
 
     #[test]
     fn file_tool_preview_is_six_lines_and_full_view_avoids_raw_content_duplication() {
+        let patch = "*** Begin Patch\n*** Update File: example.rs\n@@\n-fn old() {}\n+fn new() {}\n*** End Patch\n";
         let edit_input = serde_json::json!({
-            "path": "/tmp/example.rs",
-            "old_string": "fn old() {}",
-            "new_string": "fn new() {}",
+            "patch": patch,
         })
         .to_string();
         let mut collapsed_edit_lines = Vec::new();
         render_tool_entry(
             &mut collapsed_edit_lines,
-            "file_edit",
+            "apply_patch",
             &edit_input,
             Some("done"),
             false,
             ToolDisclosure::Collapsed,
         );
         let collapsed_edit_text = rendered_text(&collapsed_edit_lines);
-        assert!(collapsed_edit_text.starts_with("▶ [tool: file_edit]"));
+        assert!(collapsed_edit_text.starts_with("▶ [tool: apply_patch]"));
         assert!(!collapsed_edit_text.contains("fn old() {}"));
         assert!(!collapsed_edit_text.contains("fn new() {}"));
         assert!(!collapsed_edit_text.contains(&edit_input));
         assert!(collapsed_edit_text.contains("result: done"));
+
+        let mut preview_edit_lines = Vec::new();
+        render_tool_entry(
+            &mut preview_edit_lines,
+            "apply_patch",
+            &edit_input,
+            Some("done"),
+            false,
+            ToolDisclosure::Preview,
+        );
+        let preview_edit_text = rendered_text(&preview_edit_lines);
+        assert!(preview_edit_text.contains("patch: *** Begin Patch"));
+        assert!(!preview_edit_text.contains(&edit_input));
+
+        let retired_edit_input = serde_json::json!({
+            "path": "/tmp/example.rs",
+            "old_string": "fn old() {}",
+            "new_string": "fn new() {}",
+        })
+        .to_string();
+        let mut retired_preview_lines = Vec::new();
+        render_tool_entry(
+            &mut retired_preview_lines,
+            "file_edit",
+            &retired_edit_input,
+            Some("done"),
+            false,
+            ToolDisclosure::Preview,
+        );
+        let retired_preview_text = rendered_text(&retired_preview_lines);
+        assert!(retired_preview_text.starts_with("▼ [tool: file_edit]"));
+        assert!(retired_preview_text.contains("fn old() {}"));
+        assert!(retired_preview_text.contains("fn new() {}"));
+        assert!(!retired_preview_text.contains(&retired_edit_input));
 
         let content = (0..10)
             .map(|line| format!("line {line}"))
@@ -27676,8 +27721,12 @@ mod tests {
             );
         }
         assert_eq!(
-            default_tool_disclosure("file_edit", r#"{"old_string":"a","new_string":"b"}"#),
+            default_tool_disclosure("apply_patch", r#"{"patch":""}"#),
             ToolDisclosure::Collapsed
+        );
+        assert_eq!(
+            default_tool_disclosure("apply_patch", r#"{"patch":"*** Begin Patch"}"#),
+            ToolDisclosure::Preview
         );
     }
 

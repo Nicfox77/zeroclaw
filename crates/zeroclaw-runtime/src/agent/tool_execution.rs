@@ -694,22 +694,31 @@ pub fn should_execute_tools_in_parallel(
         return false;
     }
 
-    // file_edit is a read-modify-write operation. If another file mutation in
-    // the same prepared batch runs concurrently, either call can overwrite a
-    // result computed from stale contents. Preserve model order for the whole
-    // batch whenever at least one edit shares the batch with another edit or
-    // full-file write. Two file_write calls remain parallel-eligible because
-    // their atomic replacement already has sequential-equivalent
-    // last-writer-wins semantics.
-    let file_edit_count = tool_calls
+    // apply_patch computes every change from the files observed during its
+    // preflight and then commits the batch. Unknown, shell-backed, delegated,
+    // Git, or future tools may mutate files after that preflight. Keep a patch
+    // parallel only with tools that cannot observe file contents mid-write;
+    // otherwise preserve model order. Two file_write calls remain
+    // parallel-eligible because their atomic replacement already has
+    // sequential-equivalent last-writer-wins semantics.
+    let has_apply_patch = tool_calls.iter().any(|call| call.name == "apply_patch");
+    let apply_patch_count = tool_calls
         .iter()
-        .filter(|call| call.name == "file_edit")
+        .filter(|call| call.name == "apply_patch")
         .count();
-    let file_mutation_count = tool_calls
-        .iter()
-        .filter(|call| matches!(call.name.as_str(), "file_edit" | "file_write"))
-        .count();
-    if file_edit_count > 0 && file_mutation_count > 1 {
+    let unsafe_parallel_neighbor = tool_calls.iter().any(|call| {
+        call.name != "apply_patch"
+            && !matches!(
+                call.name.as_str(),
+                "glob_search"
+                    | "memory_recall"
+                    | "web_fetch"
+                    | "web_search_tool"
+                    | "calculator"
+                    | "weather"
+            )
+    });
+    if has_apply_patch && (apply_patch_count > 1 || unsafe_parallel_neighbor) {
         return false;
     }
 
@@ -1208,7 +1217,7 @@ mod tests {
     }
 
     /// Fake tool that fails with only `error` set and empty `output` — the
-    /// common case (e.g. `file_edit`, blocked shell commands) that must keep
+    /// common case (e.g. `apply_patch`, blocked shell commands) that must keep
     /// behaving exactly as before this change.
     struct FailingToolWithNoOutput;
 
@@ -2547,36 +2556,61 @@ mod tests {
     }
 
     #[test]
-    fn two_file_edits_force_sequential_execution() {
-        let calls = vec![parsed_tool_call("file_edit"), parsed_tool_call("file_edit")];
+    fn two_apply_patches_force_sequential_execution() {
+        let calls = vec![
+            parsed_tool_call("apply_patch"),
+            parsed_tool_call("apply_patch"),
+        ];
 
         assert!(
             !should_execute_tools_in_parallel(&calls, None),
-            "concurrent read-modify-write calls can silently lose one edit"
+            "concurrent patch preflights can silently lose one edit"
         );
     }
 
     #[test]
-    fn file_edit_and_file_write_force_sequential_execution() {
+    fn apply_patch_and_file_write_force_sequential_execution() {
         let calls = vec![
-            parsed_tool_call("file_edit"),
+            parsed_tool_call("apply_patch"),
             parsed_tool_call("file_write"),
         ];
 
         assert!(
             !should_execute_tools_in_parallel(&calls, None),
-            "a full-file write must not race an edit computed from stale contents"
+            "a full-file write must not invalidate a patch preflight"
         );
     }
 
     #[test]
-    fn file_edit_and_non_mutating_tool_remain_parallel_eligible() {
-        let calls = vec![parsed_tool_call("file_edit"), parsed_tool_call("file_read")];
+    fn apply_patch_and_non_file_tool_remain_parallel_eligible() {
+        let calls = vec![
+            parsed_tool_call("apply_patch"),
+            parsed_tool_call("calculator"),
+        ];
 
         assert!(
             should_execute_tools_in_parallel(&calls, None),
-            "one file mutation does not create a same-batch lost-update hazard"
+            "an unrelated tool does not create a same-batch file-content hazard"
         );
+    }
+
+    #[test]
+    fn apply_patch_and_filesystem_access_force_sequential_execution() {
+        for neighbor in [
+            "shell",
+            "git_operations",
+            "file_download",
+            "file_read",
+            "content_search",
+            "image_info",
+            "unknown_mutator",
+        ] {
+            let calls = vec![parsed_tool_call("apply_patch"), parsed_tool_call(neighbor)];
+            assert!(
+                !should_execute_tools_in_parallel(&calls, None),
+                "apply_patch must not run beside filesystem reader or writer {neighbor}"
+            );
+        }
     }
 
     #[test]

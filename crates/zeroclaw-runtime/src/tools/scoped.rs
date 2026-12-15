@@ -971,7 +971,8 @@ impl ScopedToolRegistry {
         tools_registry.retain(|tool| {
             let name = tool.name();
             let policy_ok = security.is_tool_allowed(name);
-            let caller_ok = caller_allowed.is_none_or(|list| list.iter().any(|n| n == name));
+            let caller_ok =
+                caller_allowed.is_none_or(|list| list.iter().any(|candidate| candidate == name));
             policy_ok && caller_ok
         });
         if emit_assembly_logs && tools_registry.len() != before_filter {
@@ -1451,7 +1452,11 @@ impl ScopedToolRegistry {
         // Skills and deferred MCP helpers are registered after the built-in filter,
         // so the explicit denylist must subtract once more at the final boundary.
         if let Some(excluded) = security.excluded_tools.as_deref() {
-            tools_registry.retain(|t| !excluded.iter().any(|ex| ex == t.name()));
+            tools_registry.retain(|t| {
+                !excluded
+                    .iter()
+                    .any(|ex| zeroclaw_config::builtin_tools::tool_name_matches(ex, t.name()))
+            });
             // The registry and prompt surfaces must move together: if `tool_search`
             // itself is excluded, the deferred-MCP prompt section - which always
             // instructs the model to call `tool_search` - must not survive either,
@@ -1473,7 +1478,7 @@ impl ScopedToolRegistry {
             "shell",
             "file_read",
             "file_write",
-            "file_edit",
+            "apply_patch",
             "memory_recall",
             "memory_store",
         ];
@@ -2198,7 +2203,7 @@ mod tests {
                     "shell",
                     "file_read",
                     "file_write",
-                    "file_edit",
+                    "apply_patch",
                     "memory_recall",
                     "memory_store",
                     "memory_export",

@@ -12214,7 +12214,7 @@ mod tests {
                 "shell",
                 "file_read",
                 "file_write",
-                "file_edit",
+                "apply_patch",
                 "memory_recall",
                 "memory_store",
             ];

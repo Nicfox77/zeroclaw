@@ -14682,6 +14682,7 @@ dependencies = [
  "rustix 1.1.6",
  "rustls",
  "rustls-pki-types",
+ "same-file",
  "scopeguard",
  "serde",
  "serde_json",

@@ -8,7 +8,7 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "shell",
     "file_read",
     "file_write",
-    "file_edit",
+    "apply_patch",
     "glob_search",
     "content_search",
     "memory_recall",
@@ -17,6 +17,29 @@ pub const CORE_TOOL_NAMES: &[&str] = &[
     "web_fetch",
     "git_operations",
 ];
+
+/// The configured spelling used by the retired exact-string editor.
+pub const RETIRED_FILE_EDIT_TOOL: &str = "file_edit";
+
+/// Resolve compatibility aliases to the current callable tool name.
+#[must_use]
+pub fn canonical_tool_name(name: &str) -> &str {
+    match name.trim() {
+        RETIRED_FILE_EDIT_TOOL => "apply_patch",
+        name => name,
+    }
+}
+
+/// Whether a configured tool entry authorizes `requested_name`.
+///
+/// This is intentionally used only by restrictive policy surfaces such as
+/// denials and `always_ask`. Treating the retired `file_edit` name as a
+/// fail-closed alias there prevents a compatibility gap without treating a
+/// legacy allow entry as consent for the broader `apply_patch` operation.
+#[must_use]
+pub fn tool_name_matches(configured_name: &str, requested_name: &str) -> bool {
+    canonical_tool_name(configured_name) == canonical_tool_name(requested_name)
+}
 
 /// Native adapters for external services or separately installed applications.
 pub const EXTERNAL_TOOL_NAMES: &[&str] = &[
@@ -108,6 +131,15 @@ mod tests {
         assert!(CORE_TOOL_NAMES.iter().all(|name| minimal.is_enabled(name)));
         assert!(!minimal.is_enabled("cron_list"));
         assert!(!minimal.is_enabled("weather"));
+    }
+
+    #[test]
+    fn retired_file_edit_policy_name_maps_to_apply_patch() {
+        assert_eq!(canonical_tool_name("file_edit"), "apply_patch");
+        assert_eq!(canonical_tool_name(" apply_patch "), "apply_patch");
+        assert!(tool_name_matches("file_edit", "apply_patch"));
+        assert!(tool_name_matches("apply_patch", "apply_patch"));
+        assert!(!tool_name_matches("file_edit", "file_write"));
     }
     #[test]
     fn existing_schema_three_config_defaults_to_full_without_migration() {

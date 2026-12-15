@@ -834,7 +834,7 @@ impl BrowserTool {
     /// Validates screenshot destination path against workspace policy.
     /// Runs before any backend (agent-browser, rust-native, ComputerUse) writes a screenshot file.
     ///
-    /// Applies the same guards as `file_write` / `file_edit`:
+    /// Applies the same guards as `file_write` / `apply_patch`:
     /// 1. String-level `is_path_allowed` — rejects null bytes, `..` traversal, URL-encoded traversal
     /// 2. `resolve_tool_path` + `canonicalize` parent — resolves relative/tilde paths
     /// 3. `is_resolved_path_allowed` — confirms canonical parent is inside workspace allowlist
@@ -884,7 +884,7 @@ impl BrowserTool {
     }
 
     /// The single canonical screenshot-destination validator. Applies the same
-    /// guards as `file_write` / `file_edit`:
+    /// guards as `file_write` / `apply_patch`:
     /// 1. String-level `is_path_allowed` — rejects null bytes, `..` traversal,
     ///    URL-encoded traversal.
     /// 2. `resolve_tool_path` + `canonicalize` parent — resolves relative/tilde
@@ -943,7 +943,7 @@ impl BrowserTool {
         }
 
         // Build the final *target* path (parent + file name) so we can apply
-        // the same target-level guards the file_write / file_edit tools use.
+        // the same target-level guards the file_write / apply_patch tools use.
         let Some(file_name) = full.file_name() else {
             let msg = crate::i18n::get_required_tool_string_with_args(
                 "tool-browser-screenshot-error-missing-filename",

@@ -1621,6 +1621,7 @@ fn map_tool_name_alias(tool_name: &str) -> &str {
         // File tool variations
         "fileread" | "file_read" | "readfile" | "read_file" | "file" => "file_read",
         "filewrite" | "file_write" | "writefile" | "write_file" => "file_write",
+        "applypatch" | "apply_patch" | "patch" => "apply_patch",
         "filelist" | "file_list" | "listfiles" | "list_files" => "file_list",
         // Memory variations
         "memoryrecall" | "memory_recall" | "recall" | "memrecall" => "memory_recall",
@@ -1711,8 +1712,9 @@ fn default_param_for_tool(tool: &str) -> &'static str {
         "shell" | "bash" | "sh" | "exec" | "command" | "cmd" => "command",
         // All file tools default to "path"
         "file_read" | "fileread" | "readfile" | "read_file" | "file" | "file_write"
-        | "filewrite" | "writefile" | "write_file" | "file_edit" | "fileedit" | "editfile"
-        | "edit_file" | "file_list" | "filelist" | "listfiles" | "list_files" => "path",
+        | "filewrite" | "writefile" | "write_file" | "file_list" | "filelist" | "listfiles"
+        | "list_files" => "path",
+        "apply_patch" | "applypatch" | "patch" => "patch",
         // Memory recall/forget and web search tools all default to "query"
         "memory_recall" | "memoryrecall" | "recall" | "memrecall" | "memory_forget"
         | "memoryforget" | "forget" | "memforget" | "web_search_tool" | "web_search"
@@ -5473,6 +5475,8 @@ Let me check the result."#;
     fn map_tool_name_alias_direct_coverage() {
         assert_eq!(map_tool_name_alias("bash"), "shell");
         assert_eq!(map_tool_name_alias("filelist"), "file_list");
+        assert_eq!(map_tool_name_alias("applypatch"), "apply_patch");
+        assert_eq!(map_tool_name_alias("patch"), "apply_patch");
         assert_eq!(map_tool_name_alias("memorystore"), "memory_store");
         assert_eq!(map_tool_name_alias("memoryforget"), "memory_forget");
         assert_eq!(map_tool_name_alias("http"), "http_request");
@@ -5511,6 +5515,7 @@ Let me check the result."#;
         assert_eq!(default_param_for_tool("shell"), "command");
         assert_eq!(default_param_for_tool("bash"), "command");
         assert_eq!(default_param_for_tool("file_read"), "path");
+        assert_eq!(default_param_for_tool("apply_patch"), "patch");
         assert_eq!(default_param_for_tool("memory_recall"), "query");
         assert_eq!(default_param_for_tool("memory_store"), "content");
         assert_eq!(default_param_for_tool("web_search_tool"), "query");

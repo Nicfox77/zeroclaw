@@ -3305,6 +3305,12 @@ async fn writer_task(mut rx: mpsc::Receiver<String>) {
 
 fn to_acp_raw_input(name: &str, args: &Value) -> Value {
     match name {
+        "apply_patch" => {
+            let patch = args.get("patch").cloned().unwrap_or(Value::Null);
+            serde_json::json!({ "patch": patch })
+        }
+        // Saved sessions can contain this retired tool. Render their original
+        // arguments without making the tool callable again.
         "file_edit" => {
             let path = args.get("path").cloned().unwrap_or(Value::Null);
             let old_text = args.get("old_string").cloned().unwrap_or(Value::Null);
@@ -3322,11 +3328,26 @@ fn to_acp_raw_input(name: &str, args: &Value) -> Value {
 
 fn to_acp_content(name: &str, args: &Value) -> Value {
     match name {
+        "apply_patch" => {
+            let patch = args.get("patch").cloned().unwrap_or(Value::Null);
+            serde_json::json!([{
+                "type": "content",
+                "content": {
+                    "type": "text",
+                    "text": patch
+                }
+            }])
+        }
         "file_edit" => {
             let path = args.get("path").cloned().unwrap_or(Value::Null);
             let old_text = args.get("old_string").cloned().unwrap_or(Value::Null);
             let new_text = args.get("new_string").cloned().unwrap_or(Value::Null);
-            serde_json::json!([{ "type": "diff", "path": path, "oldText": old_text, "newText": new_text }])
+            serde_json::json!([{
+                "type": "diff",
+                "path": path,
+                "oldText": old_text,
+                "newText": new_text
+            }])
         }
         "file_write" => {
             let path = args.get("path").cloned().unwrap_or(Value::Null);
@@ -3411,8 +3432,8 @@ fn map_tool_kind(name: &str) -> &'static str {
         | "composio" | "delegate" | "escalate_to_human" | "execute_pipeline" | "gemini_cli"
         | "jira" | "llm_task" | "opencode_cli" | "schedule" | "security_ops" | "shell"
         | "sop_advance" | "sop_approve" | "sop_execute" | "vi_verify" => "execute",
-        "backup" | "browser_open" | "canvas" | "cloud_ops" | "file_edit" | "file_write"
-        | "memory_export" | "memory_store" | "report_template" => "edit",
+        "apply_patch" | "backup" | "browser_open" | "canvas" | "cloud_ops" | "file_edit"
+        | "file_write" | "memory_export" | "memory_store" | "report_template" => "edit",
         "cron_add" | "poll" | "reaction" => "edit",
         "memory_forget" | "memory_purge" => "delete",
         // ACP clients often treat `read`/`search`/`fetch` calls as noisy
@@ -6279,40 +6300,54 @@ mod tests {
     }
 
     #[test]
-    fn file_edit_raw_input_uses_acp_diff_field_names() {
+    fn apply_patch_raw_input_and_content_preserve_the_patch() {
+        let patch = "*** Begin Patch\n*** Update File: src/foo.rs\n@@\n-let x = 1;\n+let x = 2;\n*** End Patch\n";
         let call = notification_for_turn_event(
             "sid",
             &TurnEvent::ToolCall {
                 id: "tc-1".to_string(),
-                name: "file_edit".to_string(),
-                args: serde_json::json!({
-                    "path": "src/foo.rs",
-                    "old_string": "let x = 1;",
-                    "new_string": "let x = 2;"
-                }),
+                name: "apply_patch".to_string(),
+                args: serde_json::json!({ "patch": patch }),
             },
         );
         let v = serde_json::to_value(call.unwrap()).unwrap();
         let raw = &v["params"]["update"]["rawInput"];
-        assert_eq!(raw["path"], "src/foo.rs");
-        assert_eq!(raw["oldText"], "let x = 1;");
-        assert_eq!(raw["newText"], "let x = 2;");
-        assert!(
-            raw.get("old_string").is_none(),
-            "old_string must not appear in rawInput"
-        );
-        assert!(
-            raw.get("new_string").is_none(),
-            "new_string must not appear in rawInput"
-        );
+        assert_eq!(raw["patch"], patch);
 
         let content = &v["params"]["update"]["content"];
-        assert!(content.is_array(), "file_edit must emit a content array");
-        let diff = &content[0];
-        assert_eq!(diff["type"], "diff");
-        assert_eq!(diff["path"], "src/foo.rs");
-        assert_eq!(diff["oldText"], "let x = 1;");
-        assert_eq!(diff["newText"], "let x = 2;");
+        assert!(content.is_array(), "apply_patch must emit a content array");
+        assert_eq!(content[0]["type"], "content");
+        assert_eq!(content[0]["content"]["text"], patch);
+    }
+
+    #[test]
+    fn history_replay_renders_retired_file_edit_as_a_diff() {
+        let mut titles = HashMap::new();
+        let call = ConversationMessage::AssistantToolCalls {
+            text: None,
+            tool_calls: vec![ToolCall {
+                id: "tc-retired-edit".into(),
+                name: "file_edit".into(),
+                arguments:
+                    r#"{"path":"src/foo.rs","old_string":"let x = 1;","new_string":"let x = 2;"}"#
+                        .into(),
+                extra_content: None,
+            }],
+            reasoning_content: None,
+        };
+
+        let notifications = history_notifications_for_message("sid", &call, &mut titles);
+        let value = serde_json::to_value(&notifications[0]).unwrap();
+        let update = &value["params"]["update"];
+
+        assert_eq!(update["name"], "file_edit");
+        assert_eq!(update["kind"], "edit");
+        assert_eq!(update["rawInput"]["path"], "src/foo.rs");
+        assert_eq!(update["rawInput"]["oldText"], "let x = 1;");
+        assert_eq!(update["rawInput"]["newText"], "let x = 2;");
+        assert_eq!(update["content"][0]["type"], "diff");
+        assert_eq!(update["content"][0]["oldText"], "let x = 1;");
+        assert_eq!(update["content"][0]["newText"], "let x = 2;");
     }
 
     #[test]
