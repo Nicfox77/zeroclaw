@@ -5,6 +5,7 @@ use std::sync::Arc;
 use zeroclaw_api::tool::{Tool, ToolOutput, ToolResult, with_ephemeral_workspace_warning};
 
 const MAX_FILE_SIZE_BYTES: u64 = 10 * 1024 * 1024;
+const FILE_READ_DESCRIPTION: &str = "Read file contents with display-only line numbers formatted as \"N: \". The line-number prefixes are not part of the file content; remove them before copying text into file_edit or file_write. Supports partial reading via offset and limit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode.";
 
 /// Read file contents with workspace sandboxing.
 pub struct FileReadTool {
@@ -52,7 +53,7 @@ impl Tool for FileReadTool {
     }
 
     fn description(&self) -> &str {
-        "Read file contents with line numbers. Supports partial reading via offset and limit. Binary and image files are rejected (use the image_info tool for images). Set encoding=\"base64\" to return raw bytes base64-encoded (for binary files such as .pdf/.xlsx/.docx); offset/limit are ignored in that mode."
+        FILE_READ_DESCRIPTION
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -424,6 +425,15 @@ mod tests {
     fn file_read_name() {
         let tool = test_tool(std::env::temp_dir());
         assert_eq!(tool.name(), "file_read");
+    }
+
+    #[test]
+    fn file_read_description_marks_line_numbers_as_display_only() {
+        let tool = test_tool(std::env::temp_dir());
+        let description = tool.description();
+        assert!(description.contains("display-only line numbers"));
+        assert!(description.contains("not part of the file content"));
+        assert!(description.contains("file_edit"));
     }
 
     #[test]

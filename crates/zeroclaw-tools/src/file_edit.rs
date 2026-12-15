@@ -35,7 +35,7 @@ impl Tool for FileEditTool {
     }
 
     fn description(&self) -> &str {
-        "Edit a file by replacing an exact string match with new content"
+        "Edit a file by replacing an exact raw-text string match with new content"
     }
 
     fn parameters_schema(&self) -> serde_json::Value {
@@ -48,7 +48,7 @@ impl Tool for FileEditTool {
                 },
                 "old_string": {
                     "type": "string",
-                    "description": "The exact text to find and replace (must appear exactly once in the file)"
+                    "description": "The exact raw file text to find and replace (must appear exactly once in the file). Do not include file_read's display-only line-number prefixes."
                 },
                 "new_string": {
                     "type": "string",
@@ -258,11 +258,46 @@ impl FileEditTool {
 }
 
 fn no_match_diagnostic(content: &str, old_string: &str) -> String {
+    fn strip_line_number_prefix(line: &str) -> Option<&str> {
+        let (line_number, text) = line.split_once(": ")?;
+        (!line_number.is_empty() && line_number.bytes().all(|byte| byte.is_ascii_digit()))
+            .then_some(text)
+    }
+
+    fn is_file_read_summary(line: &str) -> bool {
+        if line.starts_with("[Lines ") {
+            line.ends_with(']')
+        } else {
+            line.starts_with('[') && line.ends_with(" lines total]")
+        }
+    }
+
+    fn looks_like_file_read_output(text: &str) -> bool {
+        let mut saw_numbered_line = false;
+        for line in text.lines().filter(|line| !line.is_empty()) {
+            if is_file_read_summary(line) {
+                continue;
+            }
+            if strip_line_number_prefix(line).is_none() {
+                return false;
+            }
+            saw_numbered_line = true;
+        }
+        saw_numbered_line
+    }
+
     fn strip_leading_ws(s: &str) -> String {
         s.lines()
             .map(str::trim_start)
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    if looks_like_file_read_output(old_string) {
+        return "old_string appears to use file_read's display-only line-number format (`N: `). \
+                Those prefixes and the summary line are not file content. Retry with the raw, \
+                unnumbered text (or use file_write for a full replacement)."
+            .to_string();
     }
 
     let needle_norm = strip_leading_ws(old_string);
@@ -457,6 +492,16 @@ mod tests {
     }
 
     #[test]
+    fn no_match_diagnostic_flags_file_read_line_prefixes() {
+        let content = "# Heading\n\nBody\n";
+        let old = "1: # Heading\n2: \n3: Body\n[3 lines total]";
+        let msg = no_match_diagnostic(content, old);
+        assert!(msg.contains("display-only line-number format"), "{msg}");
+        assert!(msg.contains("not file content"), "{msg}");
+        assert!(msg.contains("unnumbered text"), "{msg}");
+    }
+
+    #[test]
     fn no_match_diagnostic_flags_ambiguous_whitespace_matches() {
         let content = "    a = 1;\n        a = 1;\n";
         let msg = no_match_diagnostic(content, "a = 1;");
@@ -471,6 +516,11 @@ mod tests {
         assert!(schema["properties"]["path"].is_object());
         assert!(schema["properties"]["old_string"].is_object());
         assert!(schema["properties"]["new_string"].is_object());
+        let old_string_description = schema["properties"]["old_string"]["description"]
+            .as_str()
+            .unwrap();
+        assert!(old_string_description.contains("raw file text"));
+        assert!(old_string_description.contains("display-only line-number prefixes"));
         let required = schema["required"].as_array().unwrap();
         assert!(required.contains(&json!("path")));
         assert!(required.contains(&json!("old_string")));

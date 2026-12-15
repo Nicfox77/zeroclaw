@@ -393,6 +393,15 @@ mod tests {
     }
 
     #[test]
+    fn file_read_description_marks_line_numbers_as_display_only() {
+        let map = format_ftl_messages(include_str!("../locales/en/tools.ftl"), "en");
+        let description = map.get("tool-file-read").unwrap();
+        assert!(description.contains("display-only line numbers"));
+        assert!(description.contains("not part of the file content"));
+        assert!(description.contains("file_edit"));
+    }
+
+    #[test]
     fn unknown_locale_falls_back_to_english() {
         let map = load_descriptions("xx-FAKE");
         assert!(map.contains_key("tool-shell"));
