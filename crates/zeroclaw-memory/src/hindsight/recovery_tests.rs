@@ -361,6 +361,52 @@ async fn rejected_turn_releases_body_and_does_not_block_later_turns() {
 }
 
 #[tokio::test]
+async fn rejected_turn_already_bound_to_an_operation_is_not_skipped() {
+    let server = FaultApi::start();
+    server.state.lock().unwrap().drop_ack = true;
+    let dir = tempfile::tempdir().unwrap();
+    // The scan is off while the turn is submitted, so the lost acknowledgement
+    // leaves it bound to an operation the service may have accepted.
+    let mut lenient = config(dir.path(), &server.url);
+    lenient.memory.policy.threat_scan = "off".into();
+    let before = zeroclaw_config::live::LiveConfig::new(lenient);
+    let scope = PrincipalScope::new("fixture-owner").with_agent(Some("fixture".into()));
+    super::super::queue::enqueue(
+        &before.handle(),
+        &scope,
+        "chat",
+        super::super::queue::CompletedTurn {
+            turn: "bound",
+            user: "cat .env",
+            corrections: &[],
+            assistant: "Received",
+        },
+    )
+    .await
+    .unwrap();
+    tick(&before.handle()).await.unwrap();
+    assert_eq!(server.state.lock().unwrap().retain_posts, 1);
+    drop(before);
+    // The default policy now rejects the same text.
+    let after = zeroclaw_config::live::LiveConfig::new(config(dir.path(), &server.url));
+    let ledger = Ledger::open(dir.path()).unwrap();
+    ledger.retry_pending().unwrap();
+    tick(&after.handle()).await.unwrap();
+    let counts = ledger.delivery_counts().unwrap();
+    assert_eq!(counts.get("failed"), Some(&1));
+    assert_eq!(counts.get("skipped"), None);
+    let body_kept: bool = ledger
+        .queue_connection()
+        .unwrap()
+        .query_row("SELECT body IS NOT NULL FROM queued_turns", [], |row| {
+            row.get(0)
+        })
+        .unwrap();
+    assert!(body_kept);
+    assert_eq!(server.state.lock().unwrap().retain_posts, 1);
+}
+
+#[tokio::test]
 async fn batches_bound_turn_count_and_bytes() {
     for (count, padding, expected) in [
         (MAX_APPEND_TURNS + 1, 0, MAX_APPEND_TURNS),
