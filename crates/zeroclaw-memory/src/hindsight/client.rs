@@ -486,6 +486,41 @@ mod tests {
         assert_eq!(client.health().await.unwrap_err().kind, ErrorKind::TooLarge);
         server.await.unwrap();
     }
+    fn json_response(status: &str, body: &str) -> Vec<u8> {
+        format!(
+            "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .into_bytes()
+    }
+    #[tokio::test]
+    async fn operation_reports_a_200_not_found_receipt_as_a_404() {
+        // Hindsight 1.2 and 1.3 answer 200 with this body for an unknown operation.
+        let body = r#"{"operation_id":"op-1","status":"not_found","operation_type":null}"#;
+        let (client, server) = fixture(json_response("200 OK", body)).await;
+        let error = client.operation("bank", "op-1").await.unwrap_err();
+        assert_eq!(error.status, Some(404));
+        server.await.unwrap();
+    }
+    #[tokio::test]
+    async fn operation_still_returns_known_statuses_and_real_404s() {
+        let (client, server) = fixture(json_response(
+            "200 OK",
+            r#"{"operation_id":"op-1","status":"pending"}"#,
+        ))
+        .await;
+        assert_eq!(
+            client.operation("bank", "op-1").await.unwrap().status,
+            "pending"
+        );
+        server.await.unwrap();
+        let (client, server) = fixture(json_response("404 Not Found", "{}")).await;
+        assert_eq!(
+            client.operation("bank", "op-1").await.unwrap_err().status,
+            Some(404)
+        );
+        server.await.unwrap();
+    }
     #[tokio::test]
     async fn circuit_stops_requests_after_five_transient_failures() {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
