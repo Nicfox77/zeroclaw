@@ -53,6 +53,9 @@ impl FaultApi {
                     }
                     Err(error) => panic!("fixture accept: {error}"),
                 };
+                // Accepted sockets inherit the listener's non-blocking mode on
+                // macOS, which turns the first read into a WouldBlock error.
+                stream.set_nonblocking(false).unwrap();
                 stream
                     .set_read_timeout(Some(std::time::Duration::from_secs(3)))
                     .unwrap();
