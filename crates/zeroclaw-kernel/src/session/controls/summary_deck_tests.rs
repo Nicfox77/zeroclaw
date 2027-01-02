@@ -167,7 +167,7 @@ async fn deck_rotates_without_deleting_originals_and_survives_reopen() {
         let messages = port
             .history_reader()
             .unwrap()
-            .history(port.stream.as_str(), 100)
+            .history(&port.stream.to_string(), 100)
             .await
             .unwrap()
             .unwrap();
@@ -208,7 +208,7 @@ async fn deck_rotates_without_deleting_originals_and_survives_reopen() {
         let messages = reopened
             .history_reader()
             .unwrap()
-            .history(reopened.stream.as_str(), 100)
+            .history(&reopened.stream.to_string(), 100)
             .await
             .unwrap()
             .unwrap();

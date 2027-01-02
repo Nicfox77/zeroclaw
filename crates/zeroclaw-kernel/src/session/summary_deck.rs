@@ -145,7 +145,7 @@ pub(super) fn read_deck(
 
 fn render(
     store: &dyn SessionEventStore,
-    stream: &SessionId,
+    stream: &SessionStreamId,
     deck: &Deck,
 ) -> Result<String, SessionError> {
     let mut text =
@@ -216,7 +216,7 @@ pub(super) fn reconcile(
     // as an orphan; the capsule's text explicitly marks generated provenance.
     messages.push(ConversationMessage::Chat(ChatMessage::user(render(
         owner.store.as_ref(),
-        &input.session_id,
+        &input.stream_id,
         &deck,
     )?)));
     messages.extend_from_slice(&snapshot.messages[begin.min(snapshot.messages.len())..]);
@@ -238,7 +238,7 @@ impl EngineSession {
             provider_ref,
             model,
             ..
-        }) = zeroclaw_api::session_events::capture::SessionExecutionPort::restore_model_override(
+        }) = zeroclaw_api::session_events::capture::SessionContextPort::restore_model_override(
             self,
         )
         .await?
@@ -612,14 +612,14 @@ impl EngineSession {
                 "message_refs":refs, "history_has_trim_breadcrumb":true, "summary_deck":deck,
             }))?;
             let mut projection = SessionEvent::typed(session.stream.clone(), EventData::ContextProjectionCreated {
-                source_ranges:vec![SourceRange { session_id:session.stream.clone(), from_seq:input.sequence, to_seq:input.sequence, disposition:RangeDisposition::Summarized }],
+                source_ranges:vec![SourceRange { stream_id:session.stream.clone(), from_seq:input.sequence, to_seq:input.sequence, disposition:RangeDisposition::Summarized }],
                 summary_ref:Some(summary_ref), budget:policy.context_budget as u64,
                 reason_key:"summary_deck_published".into(), algorithm_version:"summary-deck/v1".into(),
                 result_ref:StoredPayloadRef::from(&context), summary_source_refs:deck.cards.iter().flat_map(|card| card.generated_by.clone()).collect(),
                 transform_started_event_id:Some(started.clone()),
             }, EventActor::System { component:"summary_deck".into() }).map_err(AppendError::from)?;
             projection.branch_id=Some(session.branch.clone()); projection.causation_id=Some(started.clone());
-            owner.store.append_batch(AppendRequest { session_id:session.stream.clone(), expected_head:owner.store.head(&session.stream)?,
+            owner.store.append_batch(AppendRequest { stream_id:session.stream.clone(), expected_head:owner.store.head(&session.stream)?,
                 idempotency_key:format!("context-transform-outcome:{started}"), events:vec![projection], payloads:vec![summary,context], erasure_reference_commitment:None })?;
             let _ = owner.wakeups.send(session.stream);
             Ok(())

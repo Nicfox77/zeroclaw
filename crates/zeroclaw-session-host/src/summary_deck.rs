@@ -6,7 +6,7 @@ use zeroclaw_kernel::session::summary_deck::{ResolvedSummaryDeck, SummaryDeckRun
 pub(super) struct Runtime {
     pub config: LiveConfigHandle,
     pub agent: String,
-    pub session: SessionId,
+    pub session: SessionStreamId,
 }
 
 impl SummaryDeckRuntime for Runtime {
@@ -144,6 +144,7 @@ impl Runtime {
                                 messages: &messages,
                                 tools: None,
                                 thinking: None,
+                                thinking_level: None,
                             },
                             &binding.model,
                             Some(0.0),
